@@ -1,0 +1,10 @@
+*.exe
+*.out
+/bin
+
+.DS_Store
+.vscode/
+
+*.log
+
+.env
