@@ -3,16 +3,39 @@ package queue
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/aviraltrip/go-distributed-job-queue/pkg/model"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
 
+const (
+	defaultClaimIdle = time.Minute
+	statusRetention  = 7 * 24 * time.Hour
+)
+
+var ErrJobNotFound = errors.New("job not found")
+
+type Delivery struct {
+	Job       model.Job
+	MessageID string
+}
+
 type RedisQueue struct {
-	client *redis.Client
-	name   string
+	client     *redis.Client
+	name       string
+	stream     string
+	group      string
+	consumer   string
+	claimIdle  time.Duration
+	claimStart string
+	ready      bool
+	readyMu    sync.Mutex
 }
 
 func NewRedisQueue(queueName string) *RedisQueue {
@@ -20,31 +43,360 @@ func NewRedisQueue(queueName string) *RedisQueue {
 	if addr == "" {
 		addr = "localhost:6379"
 	}
-	rdb := redis.NewClient(&redis.Options{
-		Addr: addr,
-	})
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	return newRedisQueue(queueName, client, uuid.NewString(), defaultClaimIdle)
+}
+
+func newRedisQueue(queueName string, client *redis.Client, consumer string, claimIdle time.Duration) *RedisQueue {
 	return &RedisQueue{
-		client: rdb,
-		name:   queueName,
+		client:     client,
+		name:       queueName,
+		stream:     queueName + ":stream",
+		group:      queueName + ":workers",
+		consumer:   consumer,
+		claimIdle:  claimIdle,
+		claimStart: "0-0",
 	}
 }
 
+func (q *RedisQueue) Close() error {
+	return q.client.Close()
+}
+
 func (q *RedisQueue) Push(ctx context.Context, job model.Job) error {
+	if job.ID == "" {
+		return errors.New("job ID is required")
+	}
+	if err := q.ensureReady(ctx); err != nil {
+		return err
+	}
+
+	job.Status = model.JobStatusQueued
+	job.UpdatedAt = time.Now().UTC()
 	data, err := json.Marshal(job)
 	if err != nil {
 		return err
 	}
-	return q.client.LPush(ctx, q.name, data).Err()
+
+	_, err = pushJobScript.Run(ctx, q.client, []string{q.stream, q.statusKey(job.ID)}, string(data), string(job.Status)).Result()
+	return err
 }
 
-func (q *RedisQueue) Pop(ctx context.Context) (*model.Job, error) {
-	res, err := q.client.BRPop(ctx, 0*time.Second, q.name).Result()
+func (q *RedisQueue) Pop(ctx context.Context) (*Delivery, error) {
+	if err := q.ensureReady(ctx); err != nil {
+		return nil, err
+	}
+
+	for {
+		messages, next, err := q.client.XAutoClaim(ctx, &redis.XAutoClaimArgs{
+			Stream:   q.stream,
+			Group:    q.group,
+			Consumer: q.consumer,
+			MinIdle:  q.claimIdle,
+			Start:    q.claimStart,
+			Count:    1,
+		}).Result()
+		if err != nil {
+			return nil, err
+		}
+		q.claimStart = next
+		if len(messages) > 0 {
+			delivery, err := q.prepareDelivery(ctx, messages[0])
+			if errors.Is(err, errAlreadyFinished) {
+				continue
+			}
+			return delivery, err
+		}
+
+		streams, err := q.client.XReadGroup(ctx, &redis.XReadGroupArgs{
+			Group:    q.group,
+			Consumer: q.consumer,
+			Streams:  []string{q.stream, ">"},
+			Count:    1,
+			Block:    time.Second,
+		}).Result()
+		if errors.Is(err, redis.Nil) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(streams) == 0 || len(streams[0].Messages) == 0 {
+			continue
+		}
+
+		delivery, err := q.prepareDelivery(ctx, streams[0].Messages[0])
+		if errors.Is(err, errAlreadyFinished) {
+			continue
+		}
+		return delivery, err
+	}
+}
+
+func (q *RedisQueue) ScheduleRetry(ctx context.Context, delivery Delivery, job model.Job, reason string) error {
+	if err := validateDelivery(delivery, job); err != nil {
+		return err
+	}
+	job.Status = model.JobStatusRetryScheduled
+	job.Error = reason
+	job.UpdatedAt = time.Now().UTC()
+	data, err := json.Marshal(job)
+	if err != nil {
+		return err
+	}
+
+	_, err = scheduleRetryScript.Run(ctx, q.client, []string{q.stream, q.statusKey(job.ID)}, q.group, delivery.MessageID, q.consumer, string(data), string(job.Status)).Result()
+	return err
+}
+
+func (q *RedisQueue) Retry(ctx context.Context, delivery Delivery, job model.Job, reason string) error {
+	if err := validateDelivery(delivery, job); err != nil {
+		return err
+	}
+	job.Status = model.JobStatusQueued
+	job.Error = reason
+	job.UpdatedAt = time.Now().UTC()
+	data, err := json.Marshal(job)
+	if err != nil {
+		return err
+	}
+
+	_, err = retryJobScript.Run(ctx, q.client, []string{q.stream, q.statusKey(job.ID)}, q.group, delivery.MessageID, q.consumer, string(data), string(job.Status)).Result()
+	return err
+}
+
+func (q *RedisQueue) Complete(ctx context.Context, delivery Delivery) error {
+	if err := validateDelivery(delivery, delivery.Job); err != nil {
+		return err
+	}
+	job := delivery.Job
+	job.Status = model.JobStatusSucceeded
+	job.Error = ""
+	job.UpdatedAt = time.Now().UTC()
+	completedAt := job.UpdatedAt
+	job.CompletedAt = &completedAt
+	data, err := json.Marshal(job)
+	if err != nil {
+		return err
+	}
+
+	_, err = finishJobScript.Run(ctx, q.client, []string{q.stream, q.statusKey(job.ID)}, q.group, delivery.MessageID, q.consumer, string(data), string(job.Status), int(statusRetention.Seconds())).Result()
+	return err
+}
+
+func (q *RedisQueue) Fail(ctx context.Context, delivery Delivery, job model.Job, reason string) error {
+	if err := validateDelivery(delivery, job); err != nil {
+		return err
+	}
+	job.Status = model.JobStatusFailed
+	job.Error = reason
+	job.UpdatedAt = time.Now().UTC()
+	completedAt := job.UpdatedAt
+	job.CompletedAt = &completedAt
+	data, err := json.Marshal(job)
+	if err != nil {
+		return err
+	}
+
+	_, err = finishJobScript.Run(ctx, q.client, []string{q.stream, q.statusKey(job.ID)}, q.group, delivery.MessageID, q.consumer, string(data), string(job.Status), int(statusRetention.Seconds())).Result()
+	return err
+}
+
+func (q *RedisQueue) GetJob(ctx context.Context, id string) (*model.Job, error) {
+	data, err := q.client.HGet(ctx, q.statusKey(id), "job").Result()
+	if errors.Is(err, redis.Nil) {
+		return nil, ErrJobNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
+
 	var job model.Job
-	if err := json.Unmarshal([]byte(res[1]), &job); err != nil {
-		return nil, err
+	if err := json.Unmarshal([]byte(data), &job); err != nil {
+		return nil, fmt.Errorf("decode job %s: %w", id, err)
 	}
 	return &job, nil
 }
+
+func (q *RedisQueue) ensureReady(ctx context.Context) error {
+	q.readyMu.Lock()
+	defer q.readyMu.Unlock()
+
+	if q.ready {
+		return nil
+	}
+	if err := migrateListScript.Run(ctx, q.client, []string{q.name, q.stream, q.name + ":job:"}).Err(); err != nil {
+		return err
+	}
+	err := q.client.XGroupCreateMkStream(ctx, q.stream, q.group, "0").Err()
+	if err != nil && !redis.HasErrorPrefix(err, "BUSYGROUP") {
+		return err
+	}
+	q.ready = true
+	return nil
+}
+
+func (q *RedisQueue) prepareDelivery(ctx context.Context, message redis.XMessage) (*Delivery, error) {
+	payload, ok := message.Values["job"]
+	if !ok {
+		return nil, fmt.Errorf("stream message %s has no job", message.ID)
+	}
+	var job model.Job
+	if err := json.Unmarshal([]byte(fmt.Sprint(payload)), &job); err != nil {
+		return nil, fmt.Errorf("decode stream message %s: %w", message.ID, err)
+	}
+	result, err := prepareDeliveryScript.Run(
+		ctx,
+		q.client,
+		[]string{q.stream, q.statusKey(job.ID)},
+		q.group,
+		message.ID,
+		q.consumer,
+		time.Now().UTC().Format(time.RFC3339Nano),
+	).Result()
+	if err != nil {
+		return nil, err
+	}
+	if result == int64(0) {
+		return nil, errAlreadyFinished
+	}
+	data, ok := result.(string)
+	if !ok {
+		return nil, fmt.Errorf("unexpected delivery result %T", result)
+	}
+	if err := json.Unmarshal([]byte(data), &job); err != nil {
+		return nil, fmt.Errorf("decode job status for %s: %w", job.ID, err)
+	}
+	return &Delivery{Job: job, MessageID: message.ID}, nil
+}
+
+func (q *RedisQueue) statusKey(id string) string {
+	return q.name + ":job:" + id
+}
+
+func validateDelivery(delivery Delivery, job model.Job) error {
+	if delivery.MessageID == "" {
+		return errors.New("delivery message ID is required")
+	}
+	if delivery.Job.ID == "" || delivery.Job.ID != job.ID {
+		return errors.New("delivery and job IDs do not match")
+	}
+	return nil
+}
+
+var errAlreadyFinished = errors.New("job already finished")
+
+var pushJobScript = redis.NewScript(`
+local existing = redis.call("HGET", KEYS[2], "job")
+if existing then
+  local oldJob = cjson.decode(existing)
+  local newJob = cjson.decode(ARGV[1])
+  if oldJob.id == newJob.id and oldJob.type == newJob.type and oldJob.payload == newJob.payload then
+    return 0
+  end
+  return redis.error_reply("job ID already exists with different data")
+end
+redis.call("HSET", KEYS[2], "job", ARGV[1], "status", ARGV[2])
+redis.call("XADD", KEYS[1], "*", "job", ARGV[1])
+return 1
+`)
+
+var scheduleRetryScript = redis.NewScript(`
+local pending = redis.call("XPENDING", KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
+if #pending == 0 or pending[1][2] ~= ARGV[3] then
+  return redis.error_reply("job delivery is not owned by this worker")
+end
+local status = redis.call("HGET", KEYS[2], "status")
+if status == "retry_scheduled" then
+  return 0
+end
+if status ~= "running" then
+  return redis.error_reply("job is not running")
+end
+redis.call("HSET", KEYS[2], "job", ARGV[4], "status", ARGV[5])
+return 1
+`)
+
+var retryJobScript = redis.NewScript(`
+local pending = redis.call("XPENDING", KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
+if #pending == 0 or pending[1][2] ~= ARGV[3] then
+  local status = redis.call("HGET", KEYS[2], "status")
+  if status == "queued" then
+    return 0
+  end
+  return redis.error_reply("job delivery is not pending")
+end
+redis.call("HSET", KEYS[2], "job", ARGV[4], "status", ARGV[5])
+redis.call("XADD", KEYS[1], "*", "job", ARGV[4])
+redis.call("XACK", KEYS[1], ARGV[1], ARGV[2])
+redis.call("XDEL", KEYS[1], ARGV[2])
+return 1
+`)
+
+var finishJobScript = redis.NewScript(`
+local pending = redis.call("XPENDING", KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
+if #pending == 0 or pending[1][2] ~= ARGV[3] then
+  local status = redis.call("HGET", KEYS[2], "status")
+  if status == ARGV[5] then
+    return 0
+  end
+  return redis.error_reply("job delivery is not pending")
+end
+redis.call("HSET", KEYS[2], "job", ARGV[4], "status", ARGV[5])
+redis.call("EXPIRE", KEYS[2], ARGV[6])
+redis.call("XACK", KEYS[1], ARGV[1], ARGV[2])
+redis.call("XDEL", KEYS[1], ARGV[2])
+return 1
+`)
+
+var prepareDeliveryScript = redis.NewScript(`
+local pending = redis.call("XPENDING", KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
+if #pending == 0 or pending[1][2] ~= ARGV[3] then
+  return redis.error_reply("job delivery is not owned by this worker")
+end
+local data = redis.call("HGET", KEYS[2], "job")
+if not data then
+  return redis.error_reply("job status was not found")
+end
+local job = cjson.decode(data)
+if job.status == "succeeded" or job.status == "failed" then
+  redis.call("XACK", KEYS[1], ARGV[1], ARGV[2])
+  redis.call("XDEL", KEYS[1], ARGV[2])
+  return 0
+end
+job.status = "running"
+job.updated_at = ARGV[4]
+if not job.started_at then
+  job.started_at = ARGV[4]
+end
+data = cjson.encode(job)
+redis.call("HSET", KEYS[2], "job", data, "status", job.status)
+return data
+`)
+var migrateListScript = redis.NewScript(`
+local keyType = redis.call("TYPE", KEYS[1]).ok
+if keyType ~= "list" then
+  return 0
+end
+local jobs = redis.call("LRANGE", KEYS[1], 0, -1)
+local decoded = {}
+for i = #jobs, 1, -1 do
+  local job = cjson.decode(jobs[i])
+  if not job.id or job.id == "" then
+    return redis.error_reply("legacy job has no ID")
+  end
+  job.status = "queued"
+  if not job.updated_at then
+    job.updated_at = job.created_at
+  end
+  table.insert(decoded, cjson.encode(job))
+end
+for i = 1, #decoded do
+  local data = decoded[i]
+  local job = cjson.decode(data)
+  redis.call("XADD", KEYS[2], "*", "job", data)
+  redis.call("HSET", KEYS[3] .. job.id, "job", data, "status", job.status)
+end
+redis.call("DEL", KEYS[1])
+return #jobs
+`)

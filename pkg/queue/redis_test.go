@@ -1,0 +1,239 @@
+package queue
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/aviraltrip/go-distributed-job-queue/pkg/model"
+	"github.com/redis/go-redis/v9"
+)
+
+func TestPushPopAndComplete(t *testing.T) {
+	server := miniredis.RunT(t)
+	q := newTestQueue(t, server, "jobs", "worker-1", time.Second)
+	ctx := context.Background()
+
+	job := model.Job{ID: "job-1", Type: "email", Payload: "hello"}
+	if err := q.Push(ctx, job); err != nil {
+		t.Fatalf("push job: %v", err)
+	}
+
+	stored, err := q.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("get queued job: %v", err)
+	}
+	if stored.Status != model.JobStatusQueued {
+		t.Fatalf("queued status = %q, want %q", stored.Status, model.JobStatusQueued)
+	}
+
+	delivery, err := q.Pop(ctx)
+	if err != nil {
+		t.Fatalf("pop job: %v", err)
+	}
+	if delivery.Job.Status != model.JobStatusRunning || delivery.Job.StartedAt == nil {
+		t.Fatalf("delivered job = %#v, want running with start time", delivery.Job)
+	}
+	if err := q.Complete(ctx, *delivery); err != nil {
+		t.Fatalf("complete job: %v", err)
+	}
+
+	stored, err = q.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("get completed job: %v", err)
+	}
+	if stored.Status != model.JobStatusSucceeded || stored.CompletedAt == nil {
+		t.Fatalf("completed job = %#v", stored)
+	}
+	if ttl := server.TTL(q.statusKey(job.ID)); ttl != statusRetention {
+		t.Fatalf("status TTL = %s, want %s", ttl, statusRetention)
+	}
+	if got, err := q.client.XLen(ctx, q.stream).Result(); err != nil {
+		t.Fatalf("read stream length: %v", err)
+	} else if got != 0 {
+		t.Fatalf("stream length after completion = %d, want 0", got)
+	}
+	if _, err := q.GetJob(ctx, "missing"); !errors.Is(err, ErrJobNotFound) {
+		t.Fatalf("missing job error = %v, want ErrJobNotFound", err)
+	}
+}
+
+func TestRetryIsAtomicAndIdempotent(t *testing.T) {
+	server := miniredis.RunT(t)
+	q := newTestQueue(t, server, "jobs", "worker-1", time.Second)
+	ctx := context.Background()
+	job := model.Job{ID: "job-1", Type: "email"}
+
+	if err := q.Push(ctx, job); err != nil {
+		t.Fatalf("push job: %v", err)
+	}
+	delivery, err := q.Pop(ctx)
+	if err != nil {
+		t.Fatalf("pop job: %v", err)
+	}
+
+	job = delivery.Job
+	job.Retries++
+	if err := q.ScheduleRetry(ctx, *delivery, job, "temporary error"); err != nil {
+		t.Fatalf("schedule retry: %v", err)
+	}
+	stored, err := q.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("get scheduled job: %v", err)
+	}
+	if stored.Status != model.JobStatusRetryScheduled || stored.Error != "temporary error" {
+		t.Fatalf("scheduled job = %#v", stored)
+	}
+
+	if err := q.Retry(ctx, *delivery, job, "temporary error"); err != nil {
+		t.Fatalf("retry job: %v", err)
+	}
+	if err := q.Retry(ctx, *delivery, job, "temporary error"); err != nil {
+		t.Fatalf("repeat retry: %v", err)
+	}
+	if got, err := q.client.XLen(ctx, q.stream).Result(); err != nil {
+		t.Fatalf("read stream length: %v", err)
+	} else if got != 1 {
+		t.Fatalf("stream length after retry = %d, want 1", got)
+	}
+
+	stored, err = q.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("get requeued job: %v", err)
+	}
+	if stored.Status != model.JobStatusQueued || stored.Retries != 1 {
+		t.Fatalf("requeued job = %#v", stored)
+	}
+}
+
+func TestPushIsIdempotentForSameJob(t *testing.T) {
+	server := miniredis.RunT(t)
+	q := newTestQueue(t, server, "jobs", "worker-1", time.Second)
+	ctx := context.Background()
+	job := model.Job{ID: "job-1", Type: "email", Payload: "hello"}
+
+	if err := q.Push(ctx, job); err != nil {
+		t.Fatalf("first push: %v", err)
+	}
+	if err := q.Push(ctx, job); err != nil {
+		t.Fatalf("repeated push: %v", err)
+	}
+	if got, err := q.client.XLen(ctx, q.stream).Result(); err != nil {
+		t.Fatalf("read stream length: %v", err)
+	} else if got != 1 {
+		t.Fatalf("stream length = %d, want 1", got)
+	}
+}
+
+func TestFailAcknowledgesAndRetainsFailure(t *testing.T) {
+	server := miniredis.RunT(t)
+	q := newTestQueue(t, server, "jobs", "worker-1", time.Second)
+	ctx := context.Background()
+	job := model.Job{ID: "job-1", Type: "email"}
+
+	if err := q.Push(ctx, job); err != nil {
+		t.Fatalf("push job: %v", err)
+	}
+	delivery, err := q.Pop(ctx)
+	if err != nil {
+		t.Fatalf("pop job: %v", err)
+	}
+	if err := q.Fail(ctx, *delivery, delivery.Job, "invalid job type"); err != nil {
+		t.Fatalf("fail job: %v", err)
+	}
+	if err := q.Fail(ctx, *delivery, delivery.Job, "invalid job type"); err != nil {
+		t.Fatalf("repeat failure: %v", err)
+	}
+
+	stored, err := q.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("get failed job: %v", err)
+	}
+	if stored.Status != model.JobStatusFailed || stored.Error != "invalid job type" || stored.CompletedAt == nil {
+		t.Fatalf("failed job = %#v", stored)
+	}
+}
+
+func TestPopRecoversAbandonedDelivery(t *testing.T) {
+	server := miniredis.RunT(t)
+	q1 := newTestQueue(t, server, "jobs", "worker-1", time.Second)
+	q2 := newTestQueue(t, server, "jobs", "worker-2", time.Second)
+	ctx := context.Background()
+	job := model.Job{ID: "job-1", Type: "email"}
+
+	if err := q1.Push(ctx, job); err != nil {
+		t.Fatalf("push job: %v", err)
+	}
+	first, err := q1.Pop(ctx)
+	if err != nil {
+		t.Fatalf("first pop: %v", err)
+	}
+
+	server.FastForward(2 * time.Second)
+	recovered, err := q2.Pop(ctx)
+	if err != nil {
+		t.Fatalf("recover pending job: %v", err)
+	}
+	if recovered.MessageID != first.MessageID || recovered.Job.ID != job.ID {
+		t.Fatalf("recovered delivery = %#v, want original delivery %q", recovered, first.MessageID)
+	}
+	staleJob := first.Job
+	staleJob.Retries++
+	if err := q1.ScheduleRetry(ctx, *first, staleJob, "stale failure"); err == nil {
+		t.Fatal("original worker scheduled a retry after the delivery was claimed")
+	}
+	if err := q1.Retry(ctx, *first, staleJob, "stale failure"); err == nil {
+		t.Fatal("original worker requeued a delivery after it was claimed")
+	}
+	if err := q1.Complete(ctx, *first); err == nil {
+		t.Fatal("original worker completed a delivery after it was claimed by another worker")
+	}
+	if err := q2.Complete(ctx, *recovered); err != nil {
+		t.Fatalf("complete recovered job: %v", err)
+	}
+}
+
+func TestQueueMigratesExistingListJobs(t *testing.T) {
+	server := miniredis.RunT(t)
+	q := newTestQueue(t, server, "jobs", "worker-1", time.Second)
+	ctx := context.Background()
+	createdAt := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	first := `{"id":"job-1","type":"email","payload":"first","retries":0,"created_at":"` + createdAt + `"}`
+	second := `{"id":"job-2","type":"email","payload":"second","retries":0,"created_at":"` + createdAt + `"}`
+	if err := q.client.LPush(ctx, "jobs", first, second).Err(); err != nil {
+		t.Fatalf("seed old list: %v", err)
+	}
+
+	gotFirst, err := q.Pop(ctx)
+	if err != nil {
+		t.Fatalf("pop first migrated job: %v", err)
+	}
+	if gotFirst.Job.ID != "job-1" || gotFirst.Job.Payload != "first" {
+		t.Fatalf("first migrated job = %#v", gotFirst.Job)
+	}
+	if err := q.Complete(ctx, *gotFirst); err != nil {
+		t.Fatalf("complete first migrated job: %v", err)
+	}
+
+	gotSecond, err := q.Pop(ctx)
+	if err != nil {
+		t.Fatalf("pop second migrated job: %v", err)
+	}
+	if gotSecond.Job.ID != "job-2" || gotSecond.Job.Payload != "second" {
+		t.Fatalf("second migrated job = %#v", gotSecond.Job)
+	}
+}
+
+func newTestQueue(t *testing.T, server *miniredis.Miniredis, name, consumer string, claimIdle time.Duration) *RedisQueue {
+	t.Helper()
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	q := newRedisQueue(name, client, consumer, claimIdle)
+	t.Cleanup(func() {
+		if err := q.Close(); err != nil {
+			t.Errorf("close Redis client: %v", err)
+		}
+	})
+	return q
+}

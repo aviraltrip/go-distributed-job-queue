@@ -36,7 +36,7 @@ Worker Service(s)
   Accepts incoming job requests over HTTP and enqueues them into Redis.
 
 - **Redis**  
-  Holds jobs in a Redis list. The worker waits for jobs using a blocking pop. Persistence is not configured yet.
+  Stores jobs in a Redis Stream. Workers use a consumer group so unacknowledged jobs can be recovered after a worker stops.
 
 - **Worker Service**  
   Runs as an independent process that continuously consumes and processes jobs from the queue.
@@ -92,11 +92,14 @@ Jobs move through `queued` and `running`. A retryable failure moves the job to `
 - Handler errors are classified as retryable or permanent. Retryable errors use exponential backoff with jitter and a configurable retry limit. The current default is three retries after the initial attempt.
 - A job that cannot be processed after its retries is marked `failed` and kept in a dead-letter stream for inspection.
 - Delivery is at least once. Handlers should be safe to run more than once.
-- Job status is retained for seven days by default; deployments can change this period.
+- A pending delivery can be reclaimed after it has been idle for one minute. Long-running handlers may be delivered again and should be safe to retry.
+- Job status is retained for seven days. The retention period is not configurable yet.
 
 ## Current implementation status
 
-The API and worker are still the initial MVP: only job submission is implemented, the worker's processor is a stub, and the queue uses Redis lists. The status endpoint, validation, durable delivery, retry policy, and dead-letter behavior above describe the target contract for the next implementation phases.
+The API still only supports job submission, and the worker's processor is a stub. The queue now stores job status in Redis, acknowledges jobs after completion, and recovers pending deliveries. Existing list-based jobs are migrated when the new queue first starts; stop the old API and workers before upgrading so they do not add jobs during migration. The status endpoint, request validation, retry backoff, and dead-letter stream are still to be implemented.
+
+The current Compose setup does not enable Redis persistence. Streams protect jobs from worker crashes, but Redis persistence must also be configured to protect them from Redis restarts.
 
 ---
 
