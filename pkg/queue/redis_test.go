@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -76,35 +77,48 @@ func TestRetryIsAtomicAndIdempotent(t *testing.T) {
 
 	job = delivery.Job
 	job.Retries++
-	if err := q.ScheduleRetry(ctx, *delivery, job, "temporary error"); err != nil {
+	nextAttemptAt := time.Now().UTC().Add(time.Hour)
+	if err := q.ScheduleRetry(ctx, *delivery, job, "temporary error", nextAttemptAt); err != nil {
 		t.Fatalf("schedule retry: %v", err)
 	}
 	stored, err := q.GetJob(ctx, job.ID)
 	if err != nil {
 		t.Fatalf("get scheduled job: %v", err)
 	}
-	if stored.Status != model.JobStatusRetryScheduled || stored.Error != "temporary error" {
+	if stored.Status != model.JobStatusRetryScheduled || stored.Error != "temporary error" || stored.NextAttemptAt == nil || !stored.NextAttemptAt.Equal(nextAttemptAt) {
 		t.Fatalf("scheduled job = %#v", stored)
 	}
 
-	if err := q.Retry(ctx, *delivery, job, "temporary error"); err != nil {
-		t.Fatalf("retry job: %v", err)
-	}
-	if err := q.Retry(ctx, *delivery, job, "temporary error"); err != nil {
-		t.Fatalf("repeat retry: %v", err)
+	if err := q.ScheduleRetry(ctx, *delivery, job, "temporary error", nextAttemptAt); err != nil {
+		t.Fatalf("repeat schedule: %v", err)
 	}
 	if got, err := q.client.XLen(ctx, q.stream).Result(); err != nil {
 		t.Fatalf("read stream length: %v", err)
+	} else if got != 0 {
+		t.Fatalf("stream length before retry is due = %d, want 0", got)
+	}
+	if got, err := q.client.ZCard(ctx, q.delayed).Result(); err != nil {
+		t.Fatalf("read delayed count: %v", err)
 	} else if got != 1 {
-		t.Fatalf("stream length after retry = %d, want 1", got)
+		t.Fatalf("delayed count = %d, want 1", got)
 	}
 
-	stored, err = q.GetJob(ctx, job.ID)
-	if err != nil {
-		t.Fatalf("get requeued job: %v", err)
+	if err := q.promoteDueRetries(ctx); err != nil {
+		t.Fatalf("promote early retry: %v", err)
 	}
-	if stored.Status != model.JobStatusQueued || stored.Retries != 1 {
-		t.Fatalf("requeued job = %#v", stored)
+	if got, err := q.client.XLen(ctx, q.stream).Result(); err != nil {
+		t.Fatalf("read stream length: %v", err)
+	} else if got != 0 {
+		t.Fatalf("stream length before retry time = %d, want 0", got)
+	}
+
+	server.SetTime(nextAttemptAt.Add(time.Second))
+	retryDelivery, err := q.Pop(ctx)
+	if err != nil {
+		t.Fatalf("pop scheduled retry: %v", err)
+	}
+	if retryDelivery.Job.Retries != 1 || retryDelivery.Job.NextAttemptAt != nil || retryDelivery.Job.Status != model.JobStatusRunning {
+		t.Fatalf("retried job = %#v", retryDelivery.Job)
 	}
 }
 
@@ -154,6 +168,24 @@ func TestFailAcknowledgesAndRetainsFailure(t *testing.T) {
 	if stored.Status != model.JobStatusFailed || stored.Error != "invalid job type" || stored.CompletedAt == nil {
 		t.Fatalf("failed job = %#v", stored)
 	}
+	entries, err := q.client.XRange(ctx, q.deadLetter, "-", "+").Result()
+	if err != nil {
+		t.Fatalf("read dead-letter stream: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("dead-letter entries = %d, want 1", len(entries))
+	}
+	data, ok := entries[0].Values["job"].(string)
+	if !ok {
+		t.Fatal("dead-letter entry has no job data")
+	}
+	var deadJob model.Job
+	if err := json.Unmarshal([]byte(data), &deadJob); err != nil {
+		t.Fatalf("decode dead-letter job: %v", err)
+	}
+	if deadJob.ID != job.ID || deadJob.Status != model.JobStatusFailed || deadJob.Error != "invalid job type" {
+		t.Fatalf("dead-letter job = %#v", deadJob)
+	}
 }
 
 func TestPopRecoversAbandonedDelivery(t *testing.T) {
@@ -181,11 +213,8 @@ func TestPopRecoversAbandonedDelivery(t *testing.T) {
 	}
 	staleJob := first.Job
 	staleJob.Retries++
-	if err := q1.ScheduleRetry(ctx, *first, staleJob, "stale failure"); err == nil {
+	if err := q1.ScheduleRetry(ctx, *first, staleJob, "stale failure", time.Now().Add(time.Hour)); err == nil {
 		t.Fatal("original worker scheduled a retry after the delivery was claimed")
-	}
-	if err := q1.Retry(ctx, *first, staleJob, "stale failure"); err == nil {
-		t.Fatal("original worker requeued a delivery after it was claimed")
 	}
 	if err := q1.Complete(ctx, *first); err == nil {
 		t.Fatal("original worker completed a delivery after it was claimed by another worker")

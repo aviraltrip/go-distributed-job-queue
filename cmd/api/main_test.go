@@ -205,6 +205,10 @@ func TestGetJobStatus(t *testing.T) {
 				StartedAt:   &startedAt,
 				CompletedAt: &completedAt,
 			}
+			if tt.status == model.JobStatusRetryScheduled {
+				nextAttemptAt := completedAt.Add(time.Minute)
+				job.NextAttemptAt = &nextAttemptAt
+			}
 			store := &testJobStore{jobs: map[string]model.Job{job.ID: job}}
 			req := httptest.NewRequest(http.MethodGet, "/jobs/"+job.ID, nil)
 			rec := httptest.NewRecorder()
@@ -232,6 +236,9 @@ func TestGetJobStatus(t *testing.T) {
 			}
 			if response.CompletedAt == nil || !response.CompletedAt.Equal(completedAt) {
 				t.Fatalf("completed_at = %v, want %v", response.CompletedAt, completedAt)
+			}
+			if tt.status == model.JobStatusRetryScheduled && (response.NextAttemptAt == nil || !response.NextAttemptAt.Equal(*job.NextAttemptAt)) {
+				t.Fatalf("next_attempt_at = %v, want %v", response.NextAttemptAt, job.NextAttemptAt)
 			}
 		})
 	}

@@ -31,6 +31,8 @@ type RedisQueue struct {
 	name       string
 	stream     string
 	group      string
+	delayed    string
+	deadLetter string
 	consumer   string
 	claimIdle  time.Duration
 	claimStart string
@@ -53,6 +55,8 @@ func newRedisQueue(queueName string, client *redis.Client, consumer string, clai
 		name:       queueName,
 		stream:     queueName + ":stream",
 		group:      queueName + ":workers",
+		delayed:    queueName + ":delayed",
+		deadLetter: queueName + ":dead",
 		consumer:   consumer,
 		claimIdle:  claimIdle,
 		claimStart: "0-0",
@@ -88,6 +92,9 @@ func (q *RedisQueue) Pop(ctx context.Context) (*Delivery, error) {
 	}
 
 	for {
+		if err := q.promoteDueRetries(ctx); err != nil {
+			return nil, err
+		}
 		messages, next, err := q.client.XAutoClaim(ctx, &redis.XAutoClaimArgs{
 			Stream:   q.stream,
 			Group:    q.group,
@@ -133,35 +140,35 @@ func (q *RedisQueue) Pop(ctx context.Context) (*Delivery, error) {
 	}
 }
 
-func (q *RedisQueue) ScheduleRetry(ctx context.Context, delivery Delivery, job model.Job, reason string) error {
+func (q *RedisQueue) ScheduleRetry(ctx context.Context, delivery Delivery, job model.Job, reason string, nextAttemptAt time.Time) error {
 	if err := validateDelivery(delivery, job); err != nil {
 		return err
+	}
+	if nextAttemptAt.IsZero() {
+		return errors.New("next attempt time is required")
 	}
 	job.Status = model.JobStatusRetryScheduled
 	job.Error = reason
 	job.UpdatedAt = time.Now().UTC()
+	nextAttemptAt = nextAttemptAt.UTC()
+	job.NextAttemptAt = &nextAttemptAt
 	data, err := json.Marshal(job)
 	if err != nil {
 		return err
 	}
 
-	_, err = scheduleRetryScript.Run(ctx, q.client, []string{q.stream, q.statusKey(job.ID)}, q.group, delivery.MessageID, q.consumer, string(data), string(job.Status)).Result()
-	return err
-}
-
-func (q *RedisQueue) Retry(ctx context.Context, delivery Delivery, job model.Job, reason string) error {
-	if err := validateDelivery(delivery, job); err != nil {
-		return err
-	}
-	job.Status = model.JobStatusQueued
-	job.Error = reason
-	job.UpdatedAt = time.Now().UTC()
-	data, err := json.Marshal(job)
-	if err != nil {
-		return err
-	}
-
-	_, err = retryJobScript.Run(ctx, q.client, []string{q.stream, q.statusKey(job.ID)}, q.group, delivery.MessageID, q.consumer, string(data), string(job.Status)).Result()
+	_, err = scheduleRetryScript.Run(
+		ctx,
+		q.client,
+		[]string{q.stream, q.statusKey(job.ID), q.delayed},
+		q.group,
+		delivery.MessageID,
+		q.consumer,
+		string(data),
+		string(job.Status),
+		job.ID,
+		nextAttemptAt.UnixMilli(),
+	).Result()
 	return err
 }
 
@@ -173,6 +180,7 @@ func (q *RedisQueue) Complete(ctx context.Context, delivery Delivery) error {
 	job.Status = model.JobStatusSucceeded
 	job.Error = ""
 	job.UpdatedAt = time.Now().UTC()
+	job.NextAttemptAt = nil
 	completedAt := job.UpdatedAt
 	job.CompletedAt = &completedAt
 	data, err := json.Marshal(job)
@@ -191,6 +199,7 @@ func (q *RedisQueue) Fail(ctx context.Context, delivery Delivery, job model.Job,
 	job.Status = model.JobStatusFailed
 	job.Error = reason
 	job.UpdatedAt = time.Now().UTC()
+	job.NextAttemptAt = nil
 	completedAt := job.UpdatedAt
 	job.CompletedAt = &completedAt
 	data, err := json.Marshal(job)
@@ -198,7 +207,28 @@ func (q *RedisQueue) Fail(ctx context.Context, delivery Delivery, job model.Job,
 		return err
 	}
 
-	_, err = finishJobScript.Run(ctx, q.client, []string{q.stream, q.statusKey(job.ID)}, q.group, delivery.MessageID, q.consumer, string(data), string(job.Status), int(statusRetention.Seconds())).Result()
+	_, err = failJobScript.Run(
+		ctx,
+		q.client,
+		[]string{q.stream, q.statusKey(job.ID), q.deadLetter},
+		q.group,
+		delivery.MessageID,
+		q.consumer,
+		string(data),
+		string(job.Status),
+		int(statusRetention.Seconds()),
+	).Result()
+	return err
+}
+
+func (q *RedisQueue) promoteDueRetries(ctx context.Context) error {
+	_, err := promoteRetriesScript.Run(
+		ctx,
+		q.client,
+		[]string{q.delayed, q.stream, q.name + ":job:"},
+		time.Now().UTC().Format(time.RFC3339Nano),
+		100,
+	).Result()
 	return err
 }
 
@@ -287,6 +317,14 @@ func validateDelivery(delivery Delivery, job model.Job) error {
 var errAlreadyFinished = errors.New("job already finished")
 
 var pushJobScript = redis.NewScript(`
+local streamType = redis.call("TYPE", KEYS[1]).ok
+local statusType = redis.call("TYPE", KEYS[2]).ok
+if streamType ~= "none" and streamType ~= "stream" then
+  return redis.error_reply("job stream key has the wrong type")
+end
+if statusType ~= "none" and statusType ~= "hash" then
+  return redis.error_reply("job status key has the wrong type")
+end
 local existing = redis.call("HGET", KEYS[2], "job")
 if existing then
   local oldJob = cjson.decode(existing)
@@ -304,6 +342,10 @@ return 1
 var scheduleRetryScript = redis.NewScript(`
 local pending = redis.call("XPENDING", KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
 if #pending == 0 or pending[1][2] ~= ARGV[3] then
+  local status = redis.call("HGET", KEYS[2], "status")
+  if status == "retry_scheduled" then
+    return 0
+  end
   return redis.error_reply("job delivery is not owned by this worker")
 end
 local status = redis.call("HGET", KEYS[2], "status")
@@ -313,21 +355,12 @@ end
 if status ~= "running" then
   return redis.error_reply("job is not running")
 end
-redis.call("HSET", KEYS[2], "job", ARGV[4], "status", ARGV[5])
-return 1
-`)
-
-var retryJobScript = redis.NewScript(`
-local pending = redis.call("XPENDING", KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
-if #pending == 0 or pending[1][2] ~= ARGV[3] then
-  local status = redis.call("HGET", KEYS[2], "status")
-  if status == "queued" then
-    return 0
-  end
-  return redis.error_reply("job delivery is not pending")
+local delayedType = redis.call("TYPE", KEYS[3]).ok
+if delayedType ~= "none" and delayedType ~= "zset" then
+  return redis.error_reply("delayed retry key is not a sorted set")
 end
 redis.call("HSET", KEYS[2], "job", ARGV[4], "status", ARGV[5])
-redis.call("XADD", KEYS[1], "*", "job", ARGV[4])
+redis.call("ZADD", KEYS[3], ARGV[7], ARGV[6])
 redis.call("XACK", KEYS[1], ARGV[1], ARGV[2])
 redis.call("XDEL", KEYS[1], ARGV[2])
 return 1
@@ -342,6 +375,31 @@ if #pending == 0 or pending[1][2] ~= ARGV[3] then
   end
   return redis.error_reply("job delivery is not pending")
 end
+redis.call("HSET", KEYS[2], "job", ARGV[4], "status", ARGV[5])
+redis.call("EXPIRE", KEYS[2], ARGV[6])
+redis.call("XACK", KEYS[1], ARGV[1], ARGV[2])
+redis.call("XDEL", KEYS[1], ARGV[2])
+return 1
+`)
+
+var failJobScript = redis.NewScript(`
+local pending = redis.call("XPENDING", KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
+if #pending == 0 or pending[1][2] ~= ARGV[3] then
+  local status = redis.call("HGET", KEYS[2], "status")
+  if status == "failed" then
+    return 0
+  end
+  return redis.error_reply("job delivery is not owned by this worker")
+end
+local statusType = redis.call("TYPE", KEYS[2]).ok
+local deadLetterType = redis.call("TYPE", KEYS[3]).ok
+if statusType ~= "hash" then
+  return redis.error_reply("job status key has the wrong type")
+end
+if deadLetterType ~= "none" and deadLetterType ~= "stream" then
+  return redis.error_reply("dead-letter key has the wrong type")
+end
+redis.call("XADD", KEYS[3], "*", "job", ARGV[4])
 redis.call("HSET", KEYS[2], "job", ARGV[4], "status", ARGV[5])
 redis.call("EXPIRE", KEYS[2], ARGV[6])
 redis.call("XACK", KEYS[1], ARGV[1], ARGV[2])
@@ -373,6 +431,39 @@ data = cjson.encode(job)
 redis.call("HSET", KEYS[2], "job", data, "status", job.status)
 return data
 `)
+
+var promoteRetriesScript = redis.NewScript(`
+local redisTime = redis.call("TIME")
+local now = redisTime[1] * 1000 + math.floor(redisTime[2] / 1000)
+local streamType = redis.call("TYPE", KEYS[2]).ok
+if streamType ~= "none" and streamType ~= "stream" then
+  return redis.error_reply("job stream key has the wrong type")
+end
+local ids = redis.call("ZRANGEBYSCORE", KEYS[1], "-inf", now, "LIMIT", 0, ARGV[2])
+local entries = {}
+for i = 1, #ids do
+  local data = redis.call("HGET", KEYS[3] .. ids[i], "job")
+  if not data then
+    return redis.error_reply("scheduled job status was not found")
+  end
+  local job = cjson.decode(data)
+  if job.status ~= "retry_scheduled" then
+    return redis.error_reply("scheduled job has an invalid status")
+  end
+  table.insert(entries, {id = ids[i], job = job})
+end
+for i = 1, #entries do
+  local entry = entries[i]
+  entry.job.status = "queued"
+  entry.job.updated_at = ARGV[1]
+  entry.job.next_attempt_at = nil
+  local data = cjson.encode(entry.job)
+  redis.call("HSET", KEYS[3] .. entry.id, "job", data, "status", entry.job.status)
+  redis.call("XADD", KEYS[2], "*", "job", data)
+  redis.call("ZREM", KEYS[1], entry.id)
+end
+return #entries
+`)
 var migrateListScript = redis.NewScript(`
 local keyType = redis.call("TYPE", KEYS[1]).ok
 if keyType ~= "list" then
@@ -380,10 +471,18 @@ if keyType ~= "list" then
 end
 local jobs = redis.call("LRANGE", KEYS[1], 0, -1)
 local decoded = {}
+local streamType = redis.call("TYPE", KEYS[2]).ok
+if streamType ~= "none" and streamType ~= "stream" then
+  return redis.error_reply("job stream key has the wrong type")
+end
 for i = #jobs, 1, -1 do
   local job = cjson.decode(jobs[i])
   if not job.id or job.id == "" then
     return redis.error_reply("legacy job has no ID")
+  end
+  local statusType = redis.call("TYPE", KEYS[3] .. job.id).ok
+  if statusType ~= "none" and statusType ~= "hash" then
+    return redis.error_reply("legacy job status key has the wrong type")
   end
   job.status = "queued"
   if not job.updated_at then

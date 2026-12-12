@@ -56,12 +56,12 @@ Content-Type: application/json
 
 ```json
 {
-  "type": "email",
+  "type": "log",
   "payload": "hello world"
 }
 ```
 
-`type` and `payload` are required and must not be blank. `payload` is currently a string; its meaning depends on the handler registered for the job type. Requests must use `Content-Type: application/json`, contain one JSON object with no unknown fields, and stay under 1 MiB.
+`type` and `payload` are required and must not be blank. `payload` is currently a string; its meaning depends on the handler registered for the job type. The worker includes a `log` handler that writes the payload to its log. Requests must use `Content-Type: application/json`, contain one JSON object with no unknown fields, and stay under 1 MiB.
 
 Successful submission returns `202 Accepted`:
 
@@ -80,7 +80,7 @@ Malformed or invalid input returns `400 Bad Request`; a body over 1 MiB returns 
 GET /jobs/{id}
 ```
 
-The status response includes the job ID, type, status, attempt count, timestamps, and a failure reason when available. A queued job that has not run reports zero attempts; a currently running job includes its current attempt. Status is kept for seven days, after which the ID returns `404 Not Found`.
+The status response includes the job ID, type, status, attempt count, timestamps, and a failure reason when available. A retry-scheduled job also includes `next_attempt_at`. A queued job that has not run reports zero attempts; a currently running job includes its current attempt. Status is kept for seven days, after which the ID returns `404 Not Found`.
 
 ### Job states
 
@@ -88,16 +88,17 @@ Jobs move through `queued` and `running`. A retryable failure moves the job to `
 
 ## Processing and retries
 
-- The worker dispatches jobs to a handler registered for their `type`. An unknown type is a permanent failure; it must not be reported as a successful job.
-- Handler errors are classified as retryable or permanent. Retryable errors use exponential backoff with jitter and a configurable retry limit. The current default is three retries after the initial attempt.
-- A job that cannot be processed after its retries is marked `failed` and kept in a dead-letter stream for inspection.
+- The worker dispatches jobs to a handler registered for their `type`. The built-in `log` handler logs the payload; an unknown type is a permanent failure.
+- Handler errors are permanent by default. Handlers must return `retryableError(err)` for temporary failures; other errors go to the dead-letter stream. Retryable errors use exponential backoff with jitter and a configurable retry limit.
+- The default is three retries after the initial attempt, with a one-second base delay and a one-minute maximum delay. Set `JOB_MAX_RETRIES`, `JOB_RETRY_BASE_DELAY`, or `JOB_RETRY_MAX_DELAY` to change these values.
+- The next attempt time is stored in Redis. A job that cannot be processed after its retries is marked `failed` and copied to the `jobs:dead` stream for inspection.
 - Delivery is at least once. Handlers should be safe to run more than once.
 - A pending delivery can be reclaimed after it has been idle for one minute. Long-running handlers may be delivered again and should be safe to retry.
 - Job status is retained for seven days. The retention period is not configurable yet.
 
 ## Current implementation status
 
-The API supports job submission and status lookup. The worker's processor is still a stub. The queue stores job status in Redis, acknowledges jobs after completion, and recovers pending deliveries. Existing list-based jobs are migrated when the new queue first starts; stop the old API and workers before upgrading so they do not add jobs during migration. Exponential retry backoff and the dead-letter stream are still to be implemented.
+The API supports job submission and status lookup. The worker includes a sample `log` handler; applications can register their own job handlers. The queue stores job status in Redis, acknowledges jobs after completion, recovers pending deliveries, schedules retries, and stores permanent failures in the dead-letter stream. Existing list-based jobs are migrated when the new queue first starts; stop the old API and workers before upgrading so they do not add jobs during migration.
 
 The current Compose setup does not enable Redis persistence. Streams protect jobs from worker crashes, but Redis persistence must also be configured to protect them from Redis restarts.
 
@@ -146,8 +147,14 @@ go run ./cmd/worker
 ```bash
 curl -X POST \
   -H "Content-Type: application/json" \
-  -d '{"type":"email","payload":"hello world"}' \
+  -d '{"type":"log","payload":"hello world"}' \
   http://localhost:8080/jobs
+```
+
+Use the returned job ID to check progress:
+
+```bash
+curl http://localhost:8080/jobs/<job-id>
 ```
 
 ---

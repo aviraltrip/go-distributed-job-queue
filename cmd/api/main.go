@@ -29,15 +29,16 @@ type jobStore interface {
 }
 
 type jobStatusResponse struct {
-	ID          string          `json:"id"`
-	Type        string          `json:"type"`
-	Status      model.JobStatus `json:"status"`
-	Attempts    int             `json:"attempts"`
-	Error       string          `json:"error,omitempty"`
-	CreatedAt   time.Time       `json:"created_at"`
-	UpdatedAt   time.Time       `json:"updated_at"`
-	StartedAt   *time.Time      `json:"started_at,omitempty"`
-	CompletedAt *time.Time      `json:"completed_at,omitempty"`
+	ID            string          `json:"id"`
+	Type          string          `json:"type"`
+	Status        model.JobStatus `json:"status"`
+	Attempts      int             `json:"attempts"`
+	Error         string          `json:"error,omitempty"`
+	CreatedAt     time.Time       `json:"created_at"`
+	UpdatedAt     time.Time       `json:"updated_at"`
+	StartedAt     *time.Time      `json:"started_at,omitempty"`
+	CompletedAt   *time.Time      `json:"completed_at,omitempty"`
+	NextAttemptAt *time.Time      `json:"next_attempt_at,omitempty"`
 }
 
 func main() {
@@ -127,15 +128,16 @@ func getJob(w http.ResponseWriter, r *http.Request, store jobStore) {
 	}
 
 	writeJSON(w, http.StatusOK, jobStatusResponse{
-		ID:          job.ID,
-		Type:        job.Type,
-		Status:      job.Status,
-		Attempts:    jobAttempts(*job),
-		Error:       job.Error,
-		CreatedAt:   job.CreatedAt,
-		UpdatedAt:   job.UpdatedAt,
-		StartedAt:   job.StartedAt,
-		CompletedAt: job.CompletedAt,
+		ID:            job.ID,
+		Type:          job.Type,
+		Status:        job.Status,
+		Attempts:      jobAttempts(*job),
+		Error:         job.Error,
+		CreatedAt:     job.CreatedAt,
+		UpdatedAt:     job.UpdatedAt,
+		StartedAt:     job.StartedAt,
+		CompletedAt:   job.CompletedAt,
+		NextAttemptAt: job.NextAttemptAt,
 	})
 }
 
