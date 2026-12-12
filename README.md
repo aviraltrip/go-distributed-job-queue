@@ -36,21 +36,24 @@ Worker Service(s)
   Accepts incoming job requests over HTTP and enqueues them into Redis.
 
 - **Redis**  
-  Acts as a distributed, durable queue using blocking pop semantics.
+  Holds jobs in a Redis list. The worker waits for jobs using a blocking pop. Persistence is not configured yet.
 
 - **Worker Service**  
   Runs as an independent process that continuously consumes and processes jobs from the queue.
 
 ---
 
-## API Specification
+## Target API Contract
 
-### Endpoint
-```
+The planned API accepts a job and returns once it has been added to the queue. It does not wait for the worker to finish. Some parts of this contract are not implemented yet; see [Current implementation status](#current-implementation-status).
+
+### Submit a job
+
+```http
 POST /jobs
+Content-Type: application/json
 ```
 
-### Request Body
 ```json
 {
   "type": "email",
@@ -58,7 +61,10 @@ POST /jobs
 }
 ```
 
-### Response
+`type` and `payload` are required and must not be empty. `payload` is currently a string; its meaning depends on the handler registered for the job type.
+
+Successful submission returns `202 Accepted`:
+
 ```json
 {
   "id": "f2c3e9a1-7b4f-4b52-a0c0-2d8b2c9b8c9a",
@@ -66,15 +72,31 @@ POST /jobs
 }
 ```
 
----
+Malformed or invalid input returns `400 Bad Request`. A method other than `POST` returns `405 Method Not Allowed`. If the job cannot be queued, the API returns `500 Internal Server Error`.
 
-## Job Lifecycle
+### Check a job
 
-1. Client submits a job to the API
-2. API validates and enqueues the job in Redis
-3. Worker blocks on the queue and retrieves the job
-4. Job is processed asynchronously
-5. On failure, the job is retried up to a configured limit
+```http
+GET /jobs/{id}
+```
+
+The status response includes the job ID, type, status, attempt count, timestamps, and a failure reason when available. An unknown ID returns `404 Not Found`.
+
+### Job states
+
+Jobs move through `queued` and `running`. A retryable failure moves the job to `retry_scheduled`; processing can then begin again. The terminal states are `succeeded` and `failed`.
+
+## Processing and retries
+
+- The worker dispatches jobs to a handler registered for their `type`. An unknown type is a permanent failure; it must not be reported as a successful job.
+- Handler errors are classified as retryable or permanent. Retryable errors use exponential backoff with jitter and a configurable retry limit. The current default is three retries after the initial attempt.
+- A job that cannot be processed after its retries is marked `failed` and kept in a dead-letter stream for inspection.
+- Delivery is at least once. Handlers should be safe to run more than once.
+- Job status is retained for seven days by default; deployments can change this period.
+
+## Current implementation status
+
+The API and worker are still the initial MVP: only job submission is implemented, the worker's processor is a stub, and the queue uses Redis lists. The status endpoint, validation, durable delivery, retry policy, and dead-letter behavior above describe the target contract for the next implementation phases.
 
 ---
 
