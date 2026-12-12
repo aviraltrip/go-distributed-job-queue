@@ -43,9 +43,9 @@ Worker Service(s)
 
 ---
 
-## Target API Contract
+## API Contract
 
-The planned API accepts a job and returns once it has been added to the queue. It does not wait for the worker to finish. Some parts of this contract are not implemented yet; see [Current implementation status](#current-implementation-status).
+The API accepts a job and returns once it has been added to the queue. It does not wait for the worker to finish. The worker and retry behavior are still being built; see [Current implementation status](#current-implementation-status).
 
 ### Submit a job
 
@@ -61,7 +61,7 @@ Content-Type: application/json
 }
 ```
 
-`type` and `payload` are required and must not be empty. `payload` is currently a string; its meaning depends on the handler registered for the job type.
+`type` and `payload` are required and must not be blank. `payload` is currently a string; its meaning depends on the handler registered for the job type. Requests must use `Content-Type: application/json`, contain one JSON object with no unknown fields, and stay under 1 MiB.
 
 Successful submission returns `202 Accepted`:
 
@@ -72,7 +72,7 @@ Successful submission returns `202 Accepted`:
 }
 ```
 
-Malformed or invalid input returns `400 Bad Request`. A method other than `POST` returns `405 Method Not Allowed`. If the job cannot be queued, the API returns `500 Internal Server Error`.
+Malformed or invalid input returns `400 Bad Request`; a body over 1 MiB returns `413 Request Entity Too Large`; other content types return `415 Unsupported Media Type`. A method other than `POST` returns `405 Method Not Allowed`. If the job cannot be queued, the API returns `500 Internal Server Error`.
 
 ### Check a job
 
@@ -80,7 +80,7 @@ Malformed or invalid input returns `400 Bad Request`. A method other than `POST`
 GET /jobs/{id}
 ```
 
-The status response includes the job ID, type, status, attempt count, timestamps, and a failure reason when available. An unknown ID returns `404 Not Found`.
+The status response includes the job ID, type, status, attempt count, timestamps, and a failure reason when available. A queued job that has not run reports zero attempts; a currently running job includes its current attempt. Status is kept for seven days, after which the ID returns `404 Not Found`.
 
 ### Job states
 
@@ -97,7 +97,7 @@ Jobs move through `queued` and `running`. A retryable failure moves the job to `
 
 ## Current implementation status
 
-The API still only supports job submission, and the worker's processor is a stub. The queue now stores job status in Redis, acknowledges jobs after completion, and recovers pending deliveries. Existing list-based jobs are migrated when the new queue first starts; stop the old API and workers before upgrading so they do not add jobs during migration. The status endpoint, request validation, retry backoff, and dead-letter stream are still to be implemented.
+The API supports job submission and status lookup. The worker's processor is still a stub. The queue stores job status in Redis, acknowledges jobs after completion, and recovers pending deliveries. Existing list-based jobs are migrated when the new queue first starts; stop the old API and workers before upgrading so they do not add jobs during migration. Exponential retry backoff and the dead-letter stream are still to be implemented.
 
 The current Compose setup does not enable Redis persistence. Streams protect jobs from worker crashes, but Redis persistence must also be configured to protect them from Redis restarts.
 

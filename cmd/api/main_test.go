@@ -8,79 +8,156 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/aviraltrip/go-distributed-job-queue/pkg/model"
+	"github.com/aviraltrip/go-distributed-job-queue/pkg/queue"
 )
 
-type testJobQueue struct {
+type testJobStore struct {
 	job     model.Job
+	jobs    map[string]model.Job
 	pushErr error
+	getErr  error
 	pushed  bool
 }
 
-func (q *testJobQueue) Push(_ context.Context, job model.Job) error {
-	q.job = job
-	q.pushed = true
-	return q.pushErr
+func (s *testJobStore) Push(_ context.Context, job model.Job) error {
+	s.pushed = true
+	s.job = job
+	if s.pushErr != nil {
+		return s.pushErr
+	}
+	if s.jobs == nil {
+		s.jobs = make(map[string]model.Job)
+	}
+	s.jobs[job.ID] = job
+	return nil
 }
 
-func TestJobHandler(t *testing.T) {
+func (s *testJobStore) GetJob(_ context.Context, id string) (*model.Job, error) {
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
+	job, ok := s.jobs[id]
+	if !ok {
+		return nil, queue.ErrJobNotFound
+	}
+	return &job, nil
+}
+
+func TestSubmitJob(t *testing.T) {
 	tests := []struct {
-		name       string
-		method     string
-		body       string
-		pushErr    error
-		wantStatus int
-		wantPush   bool
+		name        string
+		method      string
+		body        string
+		contentType string
+		pushErr     error
+		wantStatus  int
+		wantPush    bool
+		oversized   bool
 	}{
 		{
-			name:       "queues a valid job",
-			method:     http.MethodPost,
-			body:       `{"type":"email","payload":"hello world"}`,
-			wantStatus: http.StatusOK,
-			wantPush:   true,
+			name:        "accepts a valid job",
+			method:      http.MethodPost,
+			body:        `{"type":" email ","payload":"hello world"}`,
+			contentType: "application/json; charset=utf-8",
+			wantStatus:  http.StatusAccepted,
+			wantPush:    true,
 		},
 		{
-			name:       "rejects other methods",
-			method:     http.MethodGet,
-			body:       `{}`,
-			wantStatus: http.StatusMethodNotAllowed,
+			name:        "rejects other methods",
+			method:      http.MethodGet,
+			body:        `{}`,
+			contentType: "application/json",
+			wantStatus:  http.StatusMethodNotAllowed,
 		},
 		{
-			name:       "rejects malformed JSON",
-			method:     http.MethodPost,
-			body:       `{"type":`,
-			wantStatus: http.StatusBadRequest,
+			name:        "rejects malformed JSON",
+			method:      http.MethodPost,
+			body:        `{"type":`,
+			contentType: "application/json",
+			wantStatus:  http.StatusBadRequest,
 		},
 		{
-			name:       "reports enqueue failures",
+			name:        "rejects missing fields",
+			method:      http.MethodPost,
+			body:        `{"type":"email","payload":"  "}`,
+			contentType: "application/json",
+			wantStatus:  http.StatusBadRequest,
+		},
+		{
+			name:        "rejects missing type",
+			method:      http.MethodPost,
+			body:        `{"payload":"hello"}`,
+			contentType: "application/json",
+			wantStatus:  http.StatusBadRequest,
+		},
+		{
+			name:        "rejects unknown fields",
+			method:      http.MethodPost,
+			body:        `{"type":"email","payload":"hello","other":true}`,
+			contentType: "application/json",
+			wantStatus:  http.StatusBadRequest,
+		},
+		{
+			name:        "rejects multiple JSON values",
+			method:      http.MethodPost,
+			body:        `{"type":"email","payload":"hello"} {}`,
+			contentType: "application/json",
+			wantStatus:  http.StatusBadRequest,
+		},
+		{
+			name:       "requires JSON content type",
 			method:     http.MethodPost,
-			body:       `{"type":"email","payload":"hello world"}`,
-			pushErr:    errors.New("redis unavailable"),
-			wantStatus: http.StatusInternalServerError,
-			wantPush:   true,
+			body:       `{"type":"email","payload":"hello"}`,
+			wantStatus: http.StatusUnsupportedMediaType,
+		},
+		{
+			name:        "reports enqueue failures",
+			method:      http.MethodPost,
+			body:        `{"type":"email","payload":"hello world"}`,
+			contentType: "application/json",
+			pushErr:     errors.New("redis unavailable"),
+			wantStatus:  http.StatusInternalServerError,
+			wantPush:    true,
+		},
+		{
+			name:        "rejects oversized body",
+			method:      http.MethodPost,
+			contentType: "application/json",
+			wantStatus:  http.StatusRequestEntityTooLarge,
+			oversized:   true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			q := &testJobQueue{pushErr: tt.pushErr}
-			req := httptest.NewRequest(tt.method, "/jobs", strings.NewReader(tt.body))
+			store := &testJobStore{pushErr: tt.pushErr}
+			body := tt.body
+			if tt.oversized {
+				body = `{"type":"email","payload":"hello"}` + strings.Repeat(" ", maxJobRequestBytes)
+			}
+			req := httptest.NewRequest(tt.method, "/jobs", strings.NewReader(body))
+			if tt.contentType != "" {
+				req.Header.Set("Content-Type", tt.contentType)
+			}
 			rec := httptest.NewRecorder()
 
-			newJobHandler(q).ServeHTTP(rec, req)
+			newJobHandler(store).ServeHTTP(rec, req)
 
 			if rec.Code != tt.wantStatus {
-				t.Fatalf("status = %d, want %d", rec.Code, tt.wantStatus)
+				t.Fatalf("status = %d, want %d; body: %s", rec.Code, tt.wantStatus, rec.Body.String())
 			}
-			if q.pushed != tt.wantPush {
-				t.Fatalf("job pushed = %t, want %t", q.pushed, tt.wantPush)
+			if store.pushed != tt.wantPush {
+				t.Fatalf("job pushed = %t, want %t", store.pushed, tt.wantPush)
 			}
 			if !tt.wantPush || tt.pushErr != nil {
 				return
 			}
-			if q.job.Type != "email" || q.job.Payload != "hello world" {
-				t.Fatalf("queued job = %#v", q.job)
+			if store.job.Type != "email" || store.job.Payload != "hello world" {
+				t.Fatalf("queued job = %#v", store.job)
 			}
 
 			var response struct {
@@ -90,9 +167,161 @@ func TestJobHandler(t *testing.T) {
 			if err := json.NewDecoder(rec.Body).Decode(&response); err != nil {
 				t.Fatalf("decode response: %v", err)
 			}
-			if response.ID != q.job.ID || response.Status != "queued" {
+			if response.ID != store.job.ID || response.Status != "queued" {
 				t.Fatalf("response = %#v", response)
 			}
 		})
+	}
+}
+
+func TestGetJobStatus(t *testing.T) {
+	tests := []struct {
+		name         string
+		status       model.JobStatus
+		retries      int
+		wantAttempts int
+	}{
+		{name: "queued before first attempt", status: model.JobStatusQueued, retries: 0, wantAttempts: 0},
+		{name: "queued after a failed attempt", status: model.JobStatusQueued, retries: 1, wantAttempts: 1},
+		{name: "running after a retry", status: model.JobStatusRunning, retries: 1, wantAttempts: 2},
+		{name: "retry scheduled", status: model.JobStatusRetryScheduled, retries: 2, wantAttempts: 2},
+		{name: "succeeded after a retry", status: model.JobStatusSucceeded, retries: 1, wantAttempts: 2},
+		{name: "failed after retries", status: model.JobStatusFailed, retries: 4, wantAttempts: 4},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			createdAt := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+			startedAt := createdAt.Add(time.Minute)
+			completedAt := startedAt.Add(time.Minute)
+			job := model.Job{
+				ID:          "job-1",
+				Type:        "email",
+				Status:      tt.status,
+				Retries:     tt.retries,
+				Error:       "previous failure",
+				CreatedAt:   createdAt,
+				UpdatedAt:   completedAt,
+				StartedAt:   &startedAt,
+				CompletedAt: &completedAt,
+			}
+			store := &testJobStore{jobs: map[string]model.Job{job.ID: job}}
+			req := httptest.NewRequest(http.MethodGet, "/jobs/"+job.ID, nil)
+			rec := httptest.NewRecorder()
+
+			newJobHandler(store).ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+			}
+			var response jobStatusResponse
+			if err := json.NewDecoder(rec.Body).Decode(&response); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if response.ID != job.ID || response.Type != job.Type || response.Status != tt.status {
+				t.Fatalf("response identity/status = %#v", response)
+			}
+			if response.Attempts != tt.wantAttempts {
+				t.Fatalf("attempts = %d, want %d", response.Attempts, tt.wantAttempts)
+			}
+			if response.Error != job.Error || response.CreatedAt != job.CreatedAt || response.UpdatedAt != job.UpdatedAt {
+				t.Fatalf("response details = %#v", response)
+			}
+			if response.StartedAt == nil || !response.StartedAt.Equal(startedAt) {
+				t.Fatalf("started_at = %v, want %v", response.StartedAt, startedAt)
+			}
+			if response.CompletedAt == nil || !response.CompletedAt.Equal(completedAt) {
+				t.Fatalf("completed_at = %v, want %v", response.CompletedAt, completedAt)
+			}
+		})
+	}
+}
+
+func TestGetJobErrors(t *testing.T) {
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		getErr     error
+		wantStatus int
+	}{
+		{
+			name:       "returns not found for unknown job",
+			method:     http.MethodGet,
+			path:       "/jobs/missing",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "reports storage errors",
+			method:     http.MethodGet,
+			path:       "/jobs/job-1",
+			getErr:     errors.New("redis unavailable"),
+			wantStatus: http.StatusInternalServerError,
+		},
+		{
+			name:       "rejects other methods",
+			method:     http.MethodPost,
+			path:       "/jobs/job-1",
+			wantStatus: http.StatusMethodNotAllowed,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &testJobStore{getErr: tt.getErr}
+			req := httptest.NewRequest(tt.method, tt.path, nil)
+			rec := httptest.NewRecorder()
+
+			newJobHandler(store).ServeHTTP(rec, req)
+
+			if rec.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tt.wantStatus)
+			}
+		})
+	}
+}
+
+func TestSubmitAndGetJobWithRedis(t *testing.T) {
+	server := miniredis.RunT(t)
+	t.Setenv("REDIS_ADDR", server.Addr())
+	store := queue.NewRedisQueue("api-jobs")
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close Redis client: %v", err)
+		}
+	})
+	handler := newJobHandler(store)
+
+	submit := httptest.NewRequest(http.MethodPost, "/jobs", strings.NewReader(`{"type":"email","payload":"hello"}`))
+	submit.Header.Set("Content-Type", "application/json")
+	submitResponse := httptest.NewRecorder()
+	handler.ServeHTTP(submitResponse, submit)
+	if submitResponse.Code != http.StatusAccepted {
+		t.Fatalf("submit status = %d, want %d", submitResponse.Code, http.StatusAccepted)
+	}
+
+	var submitted struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(submitResponse.Body).Decode(&submitted); err != nil {
+		t.Fatalf("decode submit response: %v", err)
+	}
+	if submitted.ID == "" {
+		t.Fatal("submit response has no job ID")
+	}
+
+	statusRequest := httptest.NewRequest(http.MethodGet, "/jobs/"+submitted.ID, nil)
+	statusResponse := httptest.NewRecorder()
+	handler.ServeHTTP(statusResponse, statusRequest)
+	if statusResponse.Code != http.StatusOK {
+		t.Fatalf("status endpoint returned %d, want %d: %s", statusResponse.Code, http.StatusOK, statusResponse.Body.String())
+	}
+
+	var status jobStatusResponse
+	if err := json.NewDecoder(statusResponse.Body).Decode(&status); err != nil {
+		t.Fatalf("decode status response: %v", err)
+	}
+	if status.ID != submitted.ID || status.Type != "email" || status.Status != model.JobStatusQueued || status.Attempts != 0 {
+		t.Fatalf("status response = %#v", status)
 	}
 }
