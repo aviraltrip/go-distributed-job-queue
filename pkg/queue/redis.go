@@ -337,7 +337,7 @@ func (q *RedisQueue) prepareDelivery(ctx context.Context, message redis.XMessage
 		return nil, fmt.Errorf("stream message %s has no job", message.ID)
 	}
 	var job model.Job
-	if err := json.Unmarshal([]byte(fmt.Sprint(payload)), &job); err != nil {
+	if err := json.Unmarshal(fmt.Appendf(nil, "%v", payload), &job); err != nil {
 		return nil, fmt.Errorf("decode stream message %s: %w", message.ID, err)
 	}
 	result, err := prepareDeliveryScript.Run(
