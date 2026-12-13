@@ -119,7 +119,7 @@ On interrupt or termination, the API stops accepting new connections and drains 
 
 The API supports job submission and status lookup. The worker includes a sample `log` handler; applications can register their own job handlers. The queue stores job status in Redis, acknowledges jobs after completion, recovers pending deliveries, schedules retries, and stores permanent failures in the dead-letter stream. Existing list-based jobs are migrated when the new queue first starts; stop the old API and workers before upgrading so they do not add jobs during migration.
 
-The current Compose setup does not enable Redis persistence. Streams protect jobs from worker crashes, but Redis persistence must also be configured to protect them from Redis restarts.
+The Compose stack enables Redis AOF persistence (`appendfsync everysec`) on a named volume and requires a password from `.env`. This limits data loss during a Redis restart to the most recent AOF write interval; it is not a substitute for backups. The local Redis container does not enable TLS, and its host port is bound to loopback only.
 
 ---
 
@@ -137,7 +137,11 @@ The current Compose setup does not enable Redis persistence. Streams protect job
 │   │   └── job.go         # Job definition
 │   └── queue/
 │       └── redis.go       # Redis queue implementation
-├── docker-compose.yml     # Redis setup
+├── Dockerfile.api         # API container image
+├── Dockerfile.worker      # Worker container image
+├── .env.example           # Local Compose configuration template
+├── .dockerignore          # Docker build context exclusions
+├── docker-compose.yml     # Redis, API, and worker services
 ├── go.mod
 ├── go.sum
 └── README.md
@@ -145,24 +149,36 @@ The current Compose setup does not enable Redis persistence. Streams protect job
 
 ---
 
-## Running Locally
+## Running with Docker Compose
 
-### 1. Start Redis
+Copy `.env.example` to `.env` and replace the sample password with a strong local value. Then build and start all services:
+
 ```bash
-docker compose up -d
+docker compose up --build -d
 ```
 
-### 2. Start the Job API
+Compose waits for Redis's authenticated health check before starting the API and worker. The API container exposes `GET /healthz` for its liveness probe; the API and Redis ports are published on `127.0.0.1` only.
+
+To follow service logs:
+
 ```bash
-go run ./cmd/api
+docker compose logs -f api worker
 ```
 
-### 3. Start the Worker
+To stop the services without deleting persisted Redis data:
+
 ```bash
-go run ./cmd/worker
+docker compose down
 ```
 
-### 4. Submit a Job
+Use `docker compose down -v` only when intentionally deleting the Redis data volume.
+
+### Running the Go processes directly
+
+Start Redis with `docker compose up -d redis`, then run the API and worker from the host. Export the same `REDIS_PASSWORD` used in `.env` and set `REDIS_ADDR=localhost:6379` for both processes.
+
+### Submit a job
+
 ```bash
 curl -X POST \
   -H "Content-Type: application/json" \

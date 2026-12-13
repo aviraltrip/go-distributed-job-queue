@@ -289,6 +289,17 @@ func TestGetJobErrors(t *testing.T) {
 	}
 }
 
+func TestHealthCheck(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	rec := httptest.NewRecorder()
+
+	newJobHandler(nil).ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("health check status = %d, want %d", rec.Code, http.StatusNoContent)
+	}
+}
+
 func TestSubmitAndGetJobWithRedis(t *testing.T) {
 	server := miniredis.RunT(t)
 	t.Setenv("REDIS_ADDR", server.Addr())

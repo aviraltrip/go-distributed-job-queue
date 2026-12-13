@@ -131,6 +131,9 @@ func serveAPI(ctx context.Context, server *http.Server, listener net.Listener, s
 
 func newJobHandler(store jobStore) http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("POST /jobs", func(w http.ResponseWriter, r *http.Request) {
 		submitJob(w, r, store)
 	})
