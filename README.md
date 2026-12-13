@@ -45,7 +45,7 @@ Worker Service(s)
 
 ## API Contract
 
-The API accepts a job and returns once it has been added to the queue. It does not wait for the worker to finish. The worker and retry behavior are still being built; see [Current implementation status](#current-implementation-status).
+The API accepts a job and returns once it has been added to the queue. It does not wait for the worker to finish.
 
 ### Submit a job
 
@@ -95,6 +95,25 @@ Jobs move through `queued` and `running`. A retryable failure moves the job to `
 - Delivery is at least once. Handlers should be safe to run more than once.
 - A pending delivery can be reclaimed after it has been idle for one minute. Long-running handlers may be delivered again and should be safe to retry.
 - Job status is retained for seven days. The retention period is not configurable yet.
+
+## Redis connection and shutdown
+
+The API and worker use the same Redis connection settings. Redis is pinged during startup, so a process exits with an error if Redis is unavailable or the connection settings are invalid.
+
+| Environment variable | Default | Description |
+| --- | --- | --- |
+| `REDIS_ADDR` | `localhost:6379` | Redis host and port |
+| `REDIS_USERNAME` | empty | Redis ACL username |
+| `REDIS_PASSWORD` | empty | Redis password |
+| `REDIS_TLS` | `false` | Set to `true` to enable TLS (minimum TLS 1.2) |
+| `REDIS_TLS_SERVER_NAME` | empty | Optional TLS server name; requires `REDIS_TLS=true` |
+| `REDIS_DIAL_TIMEOUT` | `5s` | Redis connection timeout |
+| `REDIS_READ_TIMEOUT` | `3s` | Redis read timeout |
+| `REDIS_WRITE_TIMEOUT` | `3s` | Redis write timeout |
+| `API_SHUTDOWN_TIMEOUT` | `10s` | Maximum time the API waits for active requests to finish |
+| `WORKER_SHUTDOWN_TIMEOUT` | `30s` | Maximum time the worker waits for its active job |
+
+On interrupt or termination, the API stops accepting new connections and drains active requests before closing Redis. The worker stops taking new jobs and lets its current job finish before closing Redis. If that job exceeds the shutdown timeout, the worker exits and the unacknowledged delivery can be recovered by another worker.
 
 ## Current implementation status
 

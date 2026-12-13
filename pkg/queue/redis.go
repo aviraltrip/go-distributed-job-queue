@@ -2,10 +2,12 @@ package queue
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -40,13 +42,76 @@ type RedisQueue struct {
 	readyMu    sync.Mutex
 }
 
-func NewRedisQueue(queueName string) *RedisQueue {
+func NewRedisQueue(queueName string) (*RedisQueue, error) {
+	options, err := redisOptionsFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	client := redis.NewClient(options)
+	pingTimeout := options.DialTimeout + options.ReadTimeout
+	ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
+	defer cancel()
+	if err := client.Ping(ctx).Err(); err != nil {
+		_ = client.Close()
+		return nil, fmt.Errorf("connect to Redis at %s: %w", options.Addr, err)
+	}
+	return newRedisQueue(queueName, client, uuid.NewString(), defaultClaimIdle), nil
+}
+
+func redisOptionsFromEnv() (*redis.Options, error) {
 	addr := os.Getenv("REDIS_ADDR")
 	if addr == "" {
 		addr = "localhost:6379"
 	}
-	client := redis.NewClient(&redis.Options{Addr: addr})
-	return newRedisQueue(queueName, client, uuid.NewString(), defaultClaimIdle)
+
+	dialTimeout, err := durationFromEnv("REDIS_DIAL_TIMEOUT", 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	readTimeout, err := durationFromEnv("REDIS_READ_TIMEOUT", 3*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	writeTimeout, err := durationFromEnv("REDIS_WRITE_TIMEOUT", 3*time.Second)
+	if err != nil {
+		return nil, err
+	}
+
+	options := &redis.Options{
+		Addr:         addr,
+		Username:     os.Getenv("REDIS_USERNAME"),
+		Password:     os.Getenv("REDIS_PASSWORD"),
+		DialTimeout:  dialTimeout,
+		ReadTimeout:  readTimeout,
+		WriteTimeout: writeTimeout,
+	}
+	if value := os.Getenv("REDIS_TLS"); value != "" {
+		enabled, err := strconv.ParseBool(value)
+		if err != nil {
+			return nil, fmt.Errorf("REDIS_TLS must be true or false")
+		}
+		if enabled {
+			options.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+			options.TLSConfig.ServerName = os.Getenv("REDIS_TLS_SERVER_NAME")
+		} else if os.Getenv("REDIS_TLS_SERVER_NAME") != "" {
+			return nil, errors.New("REDIS_TLS_SERVER_NAME requires REDIS_TLS=true")
+		}
+	} else if os.Getenv("REDIS_TLS_SERVER_NAME") != "" {
+		return nil, errors.New("REDIS_TLS_SERVER_NAME requires REDIS_TLS=true")
+	}
+	return options, nil
+}
+
+func durationFromEnv(name string, defaultValue time.Duration) (time.Duration, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return defaultValue, nil
+	}
+	duration, err := time.ParseDuration(value)
+	if err != nil || duration <= 0 {
+		return 0, fmt.Errorf("%s must be a positive duration", name)
+	}
+	return duration, nil
 }
 
 func newRedisQueue(queueName string, client *redis.Client, consumer string, claimIdle time.Duration) *RedisQueue {

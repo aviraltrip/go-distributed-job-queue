@@ -4,11 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"mime"
+	"net"
 	"net/http"
+	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aviraltrip/go-distributed-job-queue/pkg/model"
@@ -17,6 +22,7 @@ import (
 )
 
 const maxJobRequestBytes = 1 << 20
+const apiShutdownTimeout = 10 * time.Second
 
 type JobRequest struct {
 	Type    string `json:"type"`
@@ -42,9 +48,85 @@ type jobStatusResponse struct {
 }
 
 func main() {
-	q := queue.NewRedisQueue("jobs")
+	if err := runAPI(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func runAPI() error {
+	shutdownTimeout, err := apiGracefulShutdownTimeout()
+	if err != nil {
+		return err
+	}
+	q, err := queue.NewRedisQueue("jobs")
+	if err != nil {
+		return fmt.Errorf("initialize job queue: %w", err)
+	}
+	listener, err := net.Listen("tcp", ":8080")
+	if err != nil {
+		return errors.Join(fmt.Errorf("listen on :8080: %w", err), q.Close())
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	server := &http.Server{
+		Handler:           newJobHandler(q),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	log.Println("Job API listening on :8080")
-	log.Fatal(http.ListenAndServe(":8080", newJobHandler(q)))
+	return serveAPI(ctx, server, listener, shutdownTimeout, q.Close)
+}
+
+func apiGracefulShutdownTimeout() (time.Duration, error) {
+	value := os.Getenv("API_SHUTDOWN_TIMEOUT")
+	if value == "" {
+		return apiShutdownTimeout, nil
+	}
+	timeout, err := time.ParseDuration(value)
+	if err != nil || timeout <= 0 {
+		return 0, errors.New("API_SHUTDOWN_TIMEOUT must be a positive duration")
+	}
+	return timeout, nil
+}
+
+func serveAPI(ctx context.Context, server *http.Server, listener net.Listener, shutdownTimeout time.Duration, closeQueue func() error) error {
+	serverErr := make(chan error, 1)
+	go func() {
+		serverErr <- server.Serve(listener)
+	}()
+
+	select {
+	case err := <-serverErr:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return errors.Join(fmt.Errorf("serve API: %w", err), closeQueue())
+		}
+		return closeQueue()
+	case <-ctx.Done():
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	shutdownErr := server.Shutdown(shutdownCtx)
+	if shutdownErr != nil {
+		if closeErr := server.Close(); closeErr != nil {
+			shutdownErr = errors.Join(shutdownErr, closeErr)
+		}
+	}
+
+	serveErr := <-serverErr
+	if errors.Is(serveErr, http.ErrServerClosed) {
+		serveErr = nil
+	}
+	if serveErr != nil {
+		serveErr = fmt.Errorf("serve API: %w", serveErr)
+	}
+	if shutdownErr != nil {
+		shutdownErr = fmt.Errorf("shutdown API: %w", shutdownErr)
+	}
+	return errors.Join(serveErr, shutdownErr, closeQueue())
 }
 
 func newJobHandler(store jobStore) http.Handler {

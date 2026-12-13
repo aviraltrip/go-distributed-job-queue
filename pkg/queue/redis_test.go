@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -252,6 +253,56 @@ func TestQueueMigratesExistingListJobs(t *testing.T) {
 	}
 	if gotSecond.Job.ID != "job-2" || gotSecond.Job.Payload != "second" {
 		t.Fatalf("second migrated job = %#v", gotSecond.Job)
+	}
+}
+
+func TestRedisOptionsFromEnvironment(t *testing.T) {
+	t.Setenv("REDIS_ADDR", "redis.example:6380")
+	t.Setenv("REDIS_USERNAME", "queue-user")
+	t.Setenv("REDIS_PASSWORD", "secret")
+	t.Setenv("REDIS_TLS", "true")
+	t.Setenv("REDIS_TLS_SERVER_NAME", "redis.example")
+	t.Setenv("REDIS_DIAL_TIMEOUT", "2s")
+	t.Setenv("REDIS_READ_TIMEOUT", "4s")
+	t.Setenv("REDIS_WRITE_TIMEOUT", "5s")
+
+	options, err := redisOptionsFromEnv()
+	if err != nil {
+		t.Fatalf("read Redis options: %v", err)
+	}
+	if options.Addr != "redis.example:6380" || options.Username != "queue-user" || options.Password != "secret" {
+		t.Fatalf("Redis address/auth options = %#v", options)
+	}
+	if options.TLSConfig == nil || options.TLSConfig.MinVersion != tls.VersionTLS12 || options.TLSConfig.ServerName != "redis.example" {
+		t.Fatalf("Redis TLS options = %#v", options.TLSConfig)
+	}
+	if options.DialTimeout != 2*time.Second || options.ReadTimeout != 4*time.Second || options.WriteTimeout != 5*time.Second {
+		t.Fatalf("Redis timeouts = %#v", options)
+	}
+
+	t.Setenv("REDIS_TLS", "not-a-bool")
+	if _, err := redisOptionsFromEnv(); err == nil {
+		t.Fatal("invalid TLS setting should be rejected")
+	}
+	t.Setenv("REDIS_TLS", "false")
+	if _, err := redisOptionsFromEnv(); err == nil {
+		t.Fatal("TLS server name without TLS should be rejected")
+	}
+	t.Setenv("REDIS_TLS_SERVER_NAME", "")
+	t.Setenv("REDIS_DIAL_TIMEOUT", "-1s")
+	if _, err := redisOptionsFromEnv(); err == nil {
+		t.Fatal("invalid dial timeout should be rejected")
+	}
+}
+
+func TestNewRedisQueueFailsWhenRedisIsUnavailable(t *testing.T) {
+	t.Setenv("REDIS_ADDR", "127.0.0.1:0")
+	t.Setenv("REDIS_DIAL_TIMEOUT", "50ms")
+	t.Setenv("REDIS_READ_TIMEOUT", "50ms")
+
+	if q, err := NewRedisQueue("jobs"); err == nil {
+		_ = q.Close()
+		t.Fatal("queue initialization should fail when Redis is unavailable")
 	}
 }
 

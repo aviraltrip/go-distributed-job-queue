@@ -7,7 +7,9 @@ import (
 	"log"
 	"math/rand"
 	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/aviraltrip/go-distributed-job-queue/pkg/model"
@@ -42,19 +44,51 @@ type retryConfig struct {
 
 type jobProcessorFunc func(context.Context, model.Job) error
 
+const defaultWorkerShutdownTimeout = 30 * time.Second
+
 func (p jobProcessorFunc) Process(ctx context.Context, job model.Job) error {
 	return p(ctx, job)
 }
 
 func main() {
+	if err := runWorker(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func runWorker() error {
 	config, err := loadRetryConfig()
 	if err != nil {
-		log.Fatal(err)
+		return err
+	}
+	shutdownTimeout, err := workerShutdownTimeout()
+	if err != nil {
+		return err
+	}
+	q, err := queue.NewRedisQueue("jobs")
+	if err != nil {
+		return fmt.Errorf("initialize job queue: %w", err)
 	}
 
 	log.Println("worker started")
-	q := queue.NewRedisQueue("jobs")
-	run(context.Background(), q, newHandlerRegistry(), config)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	done := make(chan struct{})
+	go func() {
+		run(ctx, q, newHandlerRegistry(), config)
+		close(done)
+	}()
+
+	<-ctx.Done()
+	log.Println("shutdown requested; waiting for current job")
+	var shutdownErr error
+	if !waitForWorker(done, shutdownTimeout) {
+		shutdownErr = fmt.Errorf("worker shutdown exceeded %s; unfinished job remains pending", shutdownTimeout)
+	}
+	if err := q.Close(); err != nil {
+		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("close Redis connection: %w", err))
+	}
+	return shutdownErr
 }
 
 func (h handlerRegistry) Process(ctx context.Context, job model.Job) error {
@@ -79,6 +113,9 @@ func newHandlerRegistry() handlerRegistry {
 
 func run(ctx context.Context, q jobQueue, processor jobProcessor, config retryConfig) {
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		delivery, err := q.Pop(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -90,13 +127,14 @@ func run(ctx context.Context, q jobQueue, processor jobProcessor, config retryCo
 
 		job := delivery.Job
 		log.Printf("processing job %s (type=%s,retry=%d)", job.ID, job.Type, job.Retries)
-		processErr := processor.Process(ctx, job)
+		jobCtx := context.WithoutCancel(ctx)
+		processErr := processor.Process(jobCtx, job)
 		if processErr != nil {
 			job.Retries++
 			if isRetryable(processErr) && job.Retries <= config.MaxRetries {
 				delay := config.delay(job.Retries, rand.Float64())
 				nextAttemptAt := time.Now().UTC().Add(delay)
-				if err := q.ScheduleRetry(ctx, *delivery, job, processErr.Error(), nextAttemptAt); err != nil {
+				if err := q.ScheduleRetry(jobCtx, *delivery, job, processErr.Error(), nextAttemptAt); err != nil {
 					log.Printf("error scheduling retry for job %s: %v", job.ID, err)
 					continue
 				}
@@ -104,7 +142,7 @@ func run(ctx context.Context, q jobQueue, processor jobProcessor, config retryCo
 				continue
 			}
 
-			if err := q.Fail(ctx, *delivery, job, processErr.Error()); err != nil {
+			if err := q.Fail(jobCtx, *delivery, job, processErr.Error()); err != nil {
 				log.Printf("error recording failure for job %s: %v", job.ID, err)
 				continue
 			}
@@ -112,11 +150,34 @@ func run(ctx context.Context, q jobQueue, processor jobProcessor, config retryCo
 			continue
 		}
 
-		if err := q.Complete(ctx, *delivery); err != nil {
+		if err := q.Complete(jobCtx, *delivery); err != nil {
 			log.Printf("error completing job %s: %v", job.ID, err)
 			continue
 		}
 		log.Printf("job %s completed successfully", job.ID)
+	}
+}
+
+func workerShutdownTimeout() (time.Duration, error) {
+	value := os.Getenv("WORKER_SHUTDOWN_TIMEOUT")
+	if value == "" {
+		return defaultWorkerShutdownTimeout, nil
+	}
+	timeout, err := time.ParseDuration(value)
+	if err != nil || timeout <= 0 {
+		return 0, errors.New("WORKER_SHUTDOWN_TIMEOUT must be a positive duration")
+	}
+	return timeout, nil
+}
+
+func waitForWorker(done <-chan struct{}, timeout time.Duration) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
 	}
 }
 

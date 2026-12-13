@@ -127,6 +127,64 @@ func TestRunFailsAfterRetryLimit(t *testing.T) {
 	}
 }
 
+func TestRunFinishesActiveJobAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	q := &testJobQueue{
+		jobs:   []queue.Delivery{{Job: model.Job{ID: "job-1", Type: "log"}, MessageID: "message-1"}},
+		cancel: cancel,
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	processorContextErr := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		run(ctx, q, jobProcessorFunc(func(jobCtx context.Context, _ model.Job) error {
+			close(started)
+			<-release
+			processorContextErr <- jobCtx.Err()
+			return nil
+		}), retryConfig{})
+		close(done)
+	}()
+
+	<-started
+	cancel()
+	select {
+	case <-done:
+		t.Fatal("worker stopped before the active job completed")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	<-done
+
+	if err := <-processorContextErr; err != nil {
+		t.Fatalf("active job context was canceled: %v", err)
+	}
+	if len(q.completed) != 1 || q.completed[0].Job.ID != "job-1" {
+		t.Fatalf("completed jobs = %v, want the active job to complete", q.completed)
+	}
+}
+
+func TestRunDoesNotStartJobsAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	q := &testJobQueue{
+		jobs:   []queue.Delivery{{Job: model.Job{ID: "job-1", Type: "log"}, MessageID: "message-1"}},
+		cancel: cancel,
+	}
+	processed := false
+
+	run(ctx, q, jobProcessorFunc(func(context.Context, model.Job) error {
+		processed = true
+		return nil
+	}), retryConfig{})
+
+	if processed || len(q.completed) != 0 {
+		t.Fatal("worker started a job after shutdown was requested")
+	}
+}
+
 func TestHandlerRegistry(t *testing.T) {
 	seen := false
 	registry := handlerRegistry{
@@ -190,5 +248,16 @@ func TestLoadRetryConfig(t *testing.T) {
 	t.Setenv("JOB_RETRY_MAX_DELAY", "100ms")
 	if _, err := loadRetryConfig(); err == nil {
 		t.Fatal("maximum delay below base delay should be rejected")
+	}
+}
+
+func TestWorkerShutdownTimeoutConfiguration(t *testing.T) {
+	t.Setenv("WORKER_SHUTDOWN_TIMEOUT", "4s")
+	if got, err := workerShutdownTimeout(); err != nil || got != 4*time.Second {
+		t.Fatalf("configured timeout = %s, error = %v", got, err)
+	}
+	t.Setenv("WORKER_SHUTDOWN_TIMEOUT", "0")
+	if _, err := workerShutdownTimeout(); err == nil {
+		t.Fatal("zero shutdown timeout should be rejected")
 	}
 }

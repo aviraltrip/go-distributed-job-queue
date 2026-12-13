@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -291,7 +292,10 @@ func TestGetJobErrors(t *testing.T) {
 func TestSubmitAndGetJobWithRedis(t *testing.T) {
 	server := miniredis.RunT(t)
 	t.Setenv("REDIS_ADDR", server.Addr())
-	store := queue.NewRedisQueue("api-jobs")
+	store, err := queue.NewRedisQueue("api-jobs")
+	if err != nil {
+		t.Fatalf("create Redis queue: %v", err)
+	}
 	t.Cleanup(func() {
 		if err := store.Close(); err != nil {
 			t.Errorf("close Redis client: %v", err)
@@ -330,5 +334,111 @@ func TestSubmitAndGetJobWithRedis(t *testing.T) {
 	}
 	if status.ID != submitted.ID || status.Type != "email" || status.Status != model.JobStatusQueued || status.Attempts != 0 {
 		t.Fatalf("status response = %#v", status)
+	}
+}
+
+func TestServeAPIWaitsForActiveRequests(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		w.WriteHeader(http.StatusOK)
+	})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	queueClosed := make(chan struct{})
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- serveAPI(ctx, server, listener, time.Second, func() error {
+			close(queueClosed)
+			return nil
+		})
+	}()
+
+	requestDone := make(chan error, 1)
+	go func() {
+		response, err := http.Get("http://" + listener.Addr().String())
+		if err == nil {
+			_ = response.Body.Close()
+		}
+		requestDone <- err
+	}()
+	<-started
+	cancel()
+
+	select {
+	case <-queueClosed:
+		t.Fatal("Redis connection closed before the active request finished")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	if err := <-requestDone; err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	if err := <-serveDone; err != nil {
+		t.Fatalf("graceful shutdown failed: %v", err)
+	}
+	select {
+	case <-queueClosed:
+	default:
+		t.Fatal("Redis connection was not closed after server shutdown")
+	}
+}
+
+func TestServeAPIClosesAfterShutdownTimeout(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	server := &http.Server{Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		close(started)
+		<-release
+	})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	queueClosed := make(chan struct{})
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- serveAPI(ctx, server, listener, 20*time.Millisecond, func() error {
+			close(queueClosed)
+			return nil
+		})
+	}()
+
+	go func() {
+		response, err := http.Get("http://" + listener.Addr().String())
+		if err == nil {
+			_ = response.Body.Close()
+		}
+	}()
+	<-started
+	cancel()
+
+	if err := <-serveDone; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("shutdown error = %v, want deadline exceeded", err)
+	}
+	select {
+	case <-queueClosed:
+	default:
+		t.Fatal("Redis connection was not closed after shutdown timed out")
+	}
+}
+
+func TestAPIShutdownTimeoutConfiguration(t *testing.T) {
+	t.Setenv("API_SHUTDOWN_TIMEOUT", "3s")
+	if got, err := apiGracefulShutdownTimeout(); err != nil || got != 3*time.Second {
+		t.Fatalf("configured timeout = %s, error = %v", got, err)
+	}
+	t.Setenv("API_SHUTDOWN_TIMEOUT", "0")
+	if _, err := apiGracefulShutdownTimeout(); err == nil {
+		t.Fatal("zero shutdown timeout should be rejected")
 	}
 }
