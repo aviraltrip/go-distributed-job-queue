@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -23,6 +24,8 @@ import (
 
 const maxJobRequestBytes = 1 << 20
 const maxIdempotencyKeyBytes = 255
+const defaultDeadLetterPageSize = 50
+const maxDeadLetterPageSize = 100
 const apiShutdownTimeout = 10 * time.Second
 
 type JobRequest struct {
@@ -34,6 +37,8 @@ type jobStore interface {
 	Push(ctx context.Context, job model.Job) error
 	PushWithIdempotencyKey(ctx context.Context, job model.Job, key string) (string, error)
 	GetJob(ctx context.Context, id string) (*model.Job, error)
+	ListDeadLetters(ctx context.Context, cursor string, limit int) ([]queue.DeadLetter, error)
+	ReplayDeadLetter(ctx context.Context, entryID string) (string, error)
 }
 
 type jobStatusResponse struct {
@@ -47,6 +52,22 @@ type jobStatusResponse struct {
 	StartedAt     *time.Time      `json:"started_at,omitempty"`
 	CompletedAt   *time.Time      `json:"completed_at,omitempty"`
 	NextAttemptAt *time.Time      `json:"next_attempt_at,omitempty"`
+}
+
+type deadLetterResponse struct {
+	ID        string          `json:"id"`
+	JobID     string          `json:"job_id"`
+	Type      string          `json:"type"`
+	Status    model.JobStatus `json:"status"`
+	Attempts  int             `json:"attempts"`
+	Error     string          `json:"error"`
+	CreatedAt time.Time       `json:"created_at"`
+	UpdatedAt time.Time       `json:"updated_at"`
+}
+
+type deadLetterListResponse struct {
+	Items      []deadLetterResponse `json:"items"`
+	NextCursor string               `json:"next_cursor,omitempty"`
 }
 
 func main() {
@@ -142,6 +163,12 @@ func newJobHandler(store jobStore) http.Handler {
 	mux.HandleFunc("GET /jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		getJob(w, r, store)
 	})
+	mux.HandleFunc("GET /dlq", func(w http.ResponseWriter, r *http.Request) {
+		listDeadLetters(w, r, store)
+	})
+	mux.HandleFunc("POST /dlq/{id}/replay", func(w http.ResponseWriter, r *http.Request) {
+		replayDeadLetter(w, r, store)
+	})
 	return mux
 }
 
@@ -224,6 +251,106 @@ func decodeJobRequest(w http.ResponseWriter, r *http.Request) (JobRequest, int, 
 		return req, http.StatusBadRequest, errors.New("request body must contain one JSON object")
 	}
 	return req, http.StatusOK, nil
+}
+
+func listDeadLetters(w http.ResponseWriter, r *http.Request, store jobStore) {
+	cursor, limit, err := parseDeadLetterQuery(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	entries, err := store.ListDeadLetters(r.Context(), cursor, limit+1)
+	if err != nil {
+		log.Printf("failed to list dead-letter jobs: %v", err)
+		http.Error(w, "failed to list dead-letter jobs", http.StatusInternalServerError)
+		return
+	}
+
+	nextCursor := ""
+	if len(entries) > limit {
+		entries = entries[:limit]
+		nextCursor = entries[len(entries)-1].EntryID
+	}
+	items := make([]deadLetterResponse, 0, len(entries))
+	for _, entry := range entries {
+		items = append(items, deadLetterResponse{
+			ID:        entry.EntryID,
+			JobID:     entry.Job.ID,
+			Type:      entry.Job.Type,
+			Status:    entry.Job.Status,
+			Attempts:  jobAttempts(entry.Job),
+			Error:     entry.Job.Error,
+			CreatedAt: entry.Job.CreatedAt,
+			UpdatedAt: entry.Job.UpdatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, deadLetterListResponse{Items: items, NextCursor: nextCursor})
+}
+
+func parseDeadLetterQuery(r *http.Request) (string, int, error) {
+	query := r.URL.Query()
+	cursor := ""
+	if values, ok := query["cursor"]; ok {
+		if len(values) != 1 {
+			return "", 0, errors.New("cursor must be provided once")
+		}
+		cursor = values[0]
+		if cursor != "" && !validStreamID(cursor) {
+			return "", 0, errors.New("cursor must be a Redis stream entry ID")
+		}
+	}
+
+	limit := defaultDeadLetterPageSize
+	if values, ok := query["limit"]; ok {
+		if len(values) != 1 {
+			return "", 0, errors.New("limit must be provided once")
+		}
+		parsed, err := strconv.Atoi(values[0])
+		if err != nil || parsed <= 0 || parsed > maxDeadLetterPageSize {
+			return "", 0, fmt.Errorf("limit must be between 1 and %d", maxDeadLetterPageSize)
+		}
+		limit = parsed
+	}
+	return cursor, limit, nil
+}
+
+func validStreamID(id string) bool {
+	parts := strings.Split(id, "-")
+	if len(parts) != 2 {
+		return false
+	}
+	for _, part := range parts {
+		if _, err := strconv.ParseUint(part, 10, 64); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func replayDeadLetter(w http.ResponseWriter, r *http.Request, store jobStore) {
+	entryID := r.PathValue("id")
+	if !validStreamID(entryID) {
+		http.Error(w, "dead-letter entry ID must be a Redis stream entry ID", http.StatusBadRequest)
+		return
+	}
+	jobID, err := store.ReplayDeadLetter(r.Context(), entryID)
+	if errors.Is(err, queue.ErrDeadLetterNotFound) {
+		http.Error(w, "dead-letter entry not found", http.StatusNotFound)
+		return
+	}
+	if errors.Is(err, queue.ErrDeadLetterConflict) {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	if err != nil {
+		log.Printf("failed to replay dead-letter entry %s: %v", entryID, err)
+		http.Error(w, "failed to replay dead-letter job", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{
+		"id":     jobID,
+		"status": string(model.JobStatusQueued),
+	})
 }
 
 func getJob(w http.ResponseWriter, r *http.Request, store jobStore) {

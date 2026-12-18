@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,10 +27,18 @@ const (
 
 var ErrJobNotFound = errors.New("job not found")
 var ErrIdempotencyConflict = errors.New("idempotency key was already used with a different job")
+var ErrDeadLetterNotFound = errors.New("dead-letter entry not found")
+var ErrDeadLetterConflict = errors.New("dead-letter job is no longer failed")
+var ErrInvalidDeadLetterID = errors.New("invalid dead-letter entry ID")
 
 type Delivery struct {
 	Job       model.Job
 	MessageID string
+}
+
+type DeadLetter struct {
+	EntryID string
+	Job     model.Job
 }
 
 type RedisQueue struct {
@@ -370,6 +379,111 @@ func (q *RedisQueue) GetJob(ctx context.Context, id string) (*model.Job, error) 
 	return &job, nil
 }
 
+func (q *RedisQueue) ListDeadLetters(ctx context.Context, cursor string, limit int) ([]DeadLetter, error) {
+	if limit <= 0 {
+		return nil, errors.New("dead-letter limit must be positive")
+	}
+	start := "-"
+	if cursor != "" {
+		if err := validateDeadLetterID(cursor); err != nil {
+			return nil, err
+		}
+		start = "(" + cursor
+	}
+	messages, err := q.client.XRangeN(ctx, q.deadLetter, start, "+", int64(limit)).Result()
+	if err != nil {
+		return nil, err
+	}
+
+	deadLetters := make([]DeadLetter, 0, len(messages))
+	for _, message := range messages {
+		payload, ok := message.Values["job"]
+		if !ok {
+			return nil, fmt.Errorf("dead-letter entry %s has no job", message.ID)
+		}
+		var job model.Job
+		if err := json.Unmarshal(fmt.Appendf(nil, "%v", payload), &job); err != nil {
+			return nil, fmt.Errorf("decode dead-letter entry %s: %w", message.ID, err)
+		}
+		if job.ID == "" {
+			return nil, fmt.Errorf("dead-letter entry %s has no job ID", message.ID)
+		}
+		deadLetters = append(deadLetters, DeadLetter{EntryID: message.ID, Job: job})
+	}
+	return deadLetters, nil
+}
+
+func (q *RedisQueue) ReplayDeadLetter(ctx context.Context, entryID string) (string, error) {
+	if err := validateDeadLetterID(entryID); err != nil {
+		return "", err
+	}
+	messages, err := q.client.XRangeN(ctx, q.deadLetter, entryID, entryID, 1).Result()
+	if err != nil {
+		return "", err
+	}
+	if len(messages) == 0 {
+		return "", ErrDeadLetterNotFound
+	}
+	payload, ok := messages[0].Values["job"]
+	if !ok {
+		return "", fmt.Errorf("dead-letter entry %s has no job", entryID)
+	}
+	var job model.Job
+	if err := json.Unmarshal(fmt.Appendf(nil, "%v", payload), &job); err != nil {
+		return "", fmt.Errorf("decode dead-letter entry %s: %w", entryID, err)
+	}
+	if job.ID == "" || job.Status != model.JobStatusFailed {
+		return "", ErrDeadLetterConflict
+	}
+
+	job.Status = model.JobStatusQueued
+	job.Retries = 0
+	job.Error = ""
+	job.StartedAt = nil
+	job.CompletedAt = nil
+	job.NextAttemptAt = nil
+	job.UpdatedAt = time.Now().UTC()
+	data, err := json.Marshal(job)
+	if err != nil {
+		return "", err
+	}
+
+	result, err := replayDeadLetterScript.Run(
+		ctx,
+		q.client,
+		[]string{q.deadLetter, q.stream, q.statusKey(job.ID)},
+		entryID,
+		job.ID,
+		string(data),
+		string(model.JobStatusQueued),
+		int(statusRetention.Seconds()),
+	).Int64()
+	if err != nil {
+		return "", err
+	}
+	switch result {
+	case 0:
+		return "", ErrDeadLetterNotFound
+	case -1:
+		return "", ErrDeadLetterConflict
+	default:
+		return job.ID, nil
+	}
+}
+
+func validateDeadLetterID(id string) error {
+	parts := strings.Split(id, "-")
+	if len(parts) != 2 {
+		return ErrInvalidDeadLetterID
+	}
+	for _, part := range parts {
+		if _, err := strconv.ParseUint(part, 10, 64); err != nil {
+			return ErrInvalidDeadLetterID
+		}
+	}
+	return nil
+}
+
 func (q *RedisQueue) ensureReady(ctx context.Context) error {
 	q.readyMu.Lock()
 	defer q.readyMu.Unlock()
@@ -561,6 +675,55 @@ redis.call("HSET", KEYS[2], "job", ARGV[4], "status", ARGV[5])
 redis.call("EXPIRE", KEYS[2], ARGV[6])
 redis.call("XACK", KEYS[1], ARGV[1], ARGV[2])
 redis.call("XDEL", KEYS[1], ARGV[2])
+return 1
+`)
+
+var replayDeadLetterScript = redis.NewScript(`
+local deadLetterType = redis.call("TYPE", KEYS[1]).ok
+local streamType = redis.call("TYPE", KEYS[2]).ok
+local statusType = redis.call("TYPE", KEYS[3]).ok
+if deadLetterType == "none" then
+  return 0
+end
+if deadLetterType ~= "stream" then
+  return redis.error_reply("dead-letter key is not a stream")
+end
+if streamType ~= "none" and streamType ~= "stream" then
+  return redis.error_reply("job stream key has the wrong type")
+end
+if statusType ~= "none" and statusType ~= "hash" then
+  return redis.error_reply("job status key has the wrong type")
+end
+local entries = redis.call("XRANGE", KEYS[1], ARGV[1], ARGV[1])
+if #entries == 0 then
+  return 0
+end
+local entryJob
+local fields = entries[1][2]
+for i = 1, #fields, 2 do
+  if fields[i] == "job" then
+    entryJob = cjson.decode(fields[i + 1])
+    break
+  end
+end
+if not entryJob or entryJob.id ~= ARGV[2] or entryJob.status ~= "failed" then
+  return -1
+end
+local currentStatus = redis.call("HGET", KEYS[3], "status")
+if currentStatus and currentStatus ~= "failed" then
+  return -1
+end
+local currentJob = redis.call("HGET", KEYS[3], "job")
+if currentJob then
+  local decodedJob = cjson.decode(currentJob)
+  if decodedJob.id ~= ARGV[2] or decodedJob.status ~= "failed" then
+    return -1
+  end
+end
+redis.call("XADD", KEYS[2], "*", "job", ARGV[3])
+redis.call("HSET", KEYS[3], "job", ARGV[3], "status", ARGV[4])
+redis.call("EXPIRE", KEYS[3], ARGV[5])
+redis.call("XDEL", KEYS[1], ARGV[1])
 return 1
 `)
 

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -244,6 +245,181 @@ func TestFailAcknowledgesAndRetainsFailure(t *testing.T) {
 	}
 }
 
+func TestDeadLetterPaginationAndReplay(t *testing.T) {
+	server := miniredis.RunT(t)
+	q := newTestQueue(t, server, "jobs", "worker-1", time.Second)
+	ctx := context.Background()
+	createdAt := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	first := failTestJob(t, q, ctx, model.Job{
+		ID:        "job-1",
+		Type:      "flaky",
+		Payload:   `{"duration":"0s","failure_probability":1}`,
+		CreatedAt: createdAt,
+	}, 3)
+	second := failTestJob(t, q, ctx, model.Job{
+		ID:        "job-2",
+		Type:      "flaky",
+		Payload:   `{"duration":"0s","failure_probability":1}`,
+		CreatedAt: createdAt.Add(time.Second),
+	}, 1)
+
+	firstPage, err := q.ListDeadLetters(ctx, "", 1)
+	if err != nil {
+		t.Fatalf("list first dead-letter page: %v", err)
+	}
+	if len(firstPage) != 1 || firstPage[0].Job.ID != first.ID || firstPage[0].Job.Retries != 3 || firstPage[0].Job.Error != "final failure" {
+		t.Fatalf("first dead-letter page = %#v", firstPage)
+	}
+	secondPage, err := q.ListDeadLetters(ctx, firstPage[0].EntryID, 1)
+	if err != nil {
+		t.Fatalf("list second dead-letter page: %v", err)
+	}
+	if len(secondPage) != 1 || secondPage[0].Job.ID != second.ID {
+		t.Fatalf("second dead-letter page = %#v", secondPage)
+	}
+	if _, err := q.ListDeadLetters(ctx, "", 0); err == nil {
+		t.Fatal("zero page size should be rejected")
+	}
+	if _, err := q.ListDeadLetters(ctx, "invalid", 1); !errors.Is(err, ErrInvalidDeadLetterID) {
+		t.Fatalf("invalid cursor error = %v, want invalid stream ID", err)
+	}
+
+	jobID, err := q.ReplayDeadLetter(ctx, firstPage[0].EntryID)
+	if err != nil {
+		t.Fatalf("replay dead-letter job: %v", err)
+	}
+	if jobID != first.ID {
+		t.Fatalf("replayed job ID = %q, want %q", jobID, first.ID)
+	}
+	replayed, err := q.GetJob(ctx, first.ID)
+	if err != nil {
+		t.Fatalf("get replayed job: %v", err)
+	}
+	if replayed.Status != model.JobStatusQueued || replayed.Retries != 0 || replayed.Error != "" {
+		t.Fatalf("replayed job state = %#v", replayed)
+	}
+	if replayed.StartedAt != nil || replayed.CompletedAt != nil || replayed.NextAttemptAt != nil || !replayed.CreatedAt.Equal(createdAt) {
+		t.Fatalf("replayed job timestamps = %#v", replayed)
+	}
+	if ttl := server.TTL(q.statusKey(first.ID)); ttl != statusRetention {
+		t.Fatalf("replayed status TTL = %s, want %s", ttl, statusRetention)
+	}
+	if got, err := q.client.XLen(ctx, q.deadLetter).Result(); err != nil {
+		t.Fatalf("read dead-letter length: %v", err)
+	} else if got != 1 {
+		t.Fatalf("dead-letter length after replay = %d, want 1", got)
+	}
+	if got, err := q.client.XLen(ctx, q.stream).Result(); err != nil {
+		t.Fatalf("read job stream length: %v", err)
+	} else if got != 1 {
+		t.Fatalf("job stream length after replay = %d, want 1", got)
+	}
+	if _, err := q.ReplayDeadLetter(ctx, firstPage[0].EntryID); !errors.Is(err, ErrDeadLetterNotFound) {
+		t.Fatalf("repeat replay error = %v, want not found", err)
+	}
+
+	delivery, err := q.Pop(ctx)
+	if err != nil {
+		t.Fatalf("pop replayed job: %v", err)
+	}
+	if delivery.Job.ID != first.ID || delivery.Job.Retries != 0 {
+		t.Fatalf("replayed delivery = %#v", delivery.Job)
+	}
+	if err := q.Complete(ctx, *delivery); err != nil {
+		t.Fatalf("complete replayed job: %v", err)
+	}
+	replayed, err = q.GetJob(ctx, first.ID)
+	if err != nil {
+		t.Fatalf("get completed replay: %v", err)
+	}
+	if replayed.Status != model.JobStatusSucceeded {
+		t.Fatalf("completed replay status = %q, want %q", replayed.Status, model.JobStatusSucceeded)
+	}
+}
+
+func TestReplayDeadLetterIsAtomicForConcurrentRequests(t *testing.T) {
+	server := miniredis.RunT(t)
+	q := newTestQueue(t, server, "jobs", "worker-1", time.Second)
+	ctx := context.Background()
+	failTestJob(t, q, ctx, model.Job{ID: "job-1", Type: "flaky"}, 2)
+	entries, err := q.ListDeadLetters(ctx, "", 1)
+	if err != nil {
+		t.Fatalf("list dead-letter entries: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("dead-letter entries = %d, want 1", len(entries))
+	}
+
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	var workers sync.WaitGroup
+	for range 2 {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			<-start
+			_, err := q.ReplayDeadLetter(ctx, entries[0].EntryID)
+			results <- err
+		}()
+	}
+	close(start)
+	workers.Wait()
+	close(results)
+
+	successes := 0
+	notFound := 0
+	for err := range results {
+		switch {
+		case err == nil:
+			successes++
+		case errors.Is(err, ErrDeadLetterNotFound):
+			notFound++
+		default:
+			t.Fatalf("concurrent replay error = %v", err)
+		}
+	}
+	if successes != 1 || notFound != 1 {
+		t.Fatalf("replay results = %d successful, %d not found; want one of each", successes, notFound)
+	}
+	if got, err := q.client.XLen(ctx, q.stream).Result(); err != nil {
+		t.Fatalf("read job stream length: %v", err)
+	} else if got != 1 {
+		t.Fatalf("job stream length = %d, want 1", got)
+	}
+}
+
+func TestReplayDeadLetterRejectsChangedJobState(t *testing.T) {
+	server := miniredis.RunT(t)
+	q := newTestQueue(t, server, "jobs", "worker-1", time.Second)
+	ctx := context.Background()
+	failTestJob(t, q, ctx, model.Job{ID: "job-1", Type: "flaky"}, 1)
+	entries, err := q.ListDeadLetters(ctx, "", 1)
+	if err != nil {
+		t.Fatalf("list dead-letter entries: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("dead-letter entries = %d, want 1", len(entries))
+	}
+	if err := q.client.HSet(ctx, q.statusKey("job-1"), "status", string(model.JobStatusSucceeded)).Err(); err != nil {
+		t.Fatalf("change job status: %v", err)
+	}
+
+	if _, err := q.ReplayDeadLetter(ctx, entries[0].EntryID); !errors.Is(err, ErrDeadLetterConflict) {
+		t.Fatalf("replay error = %v, want dead-letter conflict", err)
+	}
+	if got, err := q.client.XLen(ctx, q.deadLetter).Result(); err != nil {
+		t.Fatalf("read dead-letter length: %v", err)
+	} else if got != 1 {
+		t.Fatalf("dead-letter length = %d, want 1", got)
+	}
+	if got, err := q.client.XLen(ctx, q.stream).Result(); err != nil {
+		t.Fatalf("read job stream length: %v", err)
+	} else if got != 0 {
+		t.Fatalf("job stream length = %d, want 0", got)
+	}
+}
+
 func TestPopRecoversAbandonedDelivery(t *testing.T) {
 	server := miniredis.RunT(t)
 	q1 := newTestQueue(t, server, "jobs", "worker-1", time.Second)
@@ -376,4 +552,21 @@ func newTestQueue(t *testing.T, server *miniredis.Miniredis, name, consumer stri
 func idempotencyKeyHash(key string) string {
 	hash := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(hash[:])
+}
+
+func failTestJob(t *testing.T, q *RedisQueue, ctx context.Context, job model.Job, retries int) model.Job {
+	t.Helper()
+	if err := q.Push(ctx, job); err != nil {
+		t.Fatalf("push job %s: %v", job.ID, err)
+	}
+	delivery, err := q.Pop(ctx)
+	if err != nil {
+		t.Fatalf("pop job %s: %v", job.ID, err)
+	}
+	job = delivery.Job
+	job.Retries = retries
+	if err := q.Fail(ctx, *delivery, job, "final failure"); err != nil {
+		t.Fatalf("fail job %s: %v", job.ID, err)
+	}
+	return job
 }

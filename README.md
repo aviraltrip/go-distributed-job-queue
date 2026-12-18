@@ -5,6 +5,7 @@ A Go job queue backed by Redis Streams. The API accepts jobs; workers process th
 ## What it supports
 
 - `POST /jobs` to submit jobs; `GET /jobs/{id}` to check status.
+- `GET /dlq` to inspect dead-lettered jobs; `POST /dlq/{entry-id}/replay` to replay one.
 - Redis consumer groups with recovery of abandoned deliveries.
 - Exponential retries with jitter and a dead-letter stream.
 - Graceful API and worker shutdown.
@@ -33,6 +34,8 @@ curl.exe -X POST -H "Content-Type: application/json" `
 ```
 
 `POST /jobs` also accepts an optional `Idempotency-Key` header. The key-to-job mapping and stream enqueue are written by one Redis script and expire after 24 hours. Reusing a key with a different type or payload returns `409 Conflict`. This prevents duplicate enqueueing for that key; it does not change at-least-once delivery or make a handler idempotent.
+
+`GET /dlq` accepts `limit` (default 50, maximum 100) and an optional `cursor` from the previous response's `next_cursor`. Each entry's `id` is its Redis stream entry ID; use it in the replay path. Listing includes the job ID, type, status, attempt count, error, and timestamps, but not the payload. Replay returns `202 Accepted`, reuses the job ID, resets attempts and processing timestamps, and preserves the original creation time. The replay operation moves the entry back to the main stream atomically. These operational endpoints have no built-in authentication; expose the API only on trusted networks.
 
 ## Run with Docker Compose
 
