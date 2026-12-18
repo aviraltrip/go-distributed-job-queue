@@ -2,13 +2,18 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math/rand"
+	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -45,6 +50,8 @@ type retryConfig struct {
 type jobProcessorFunc func(context.Context, model.Job) error
 
 const defaultWorkerShutdownTimeout = 30 * time.Second
+const defaultHTTPHandlerTimeout = 10 * time.Second
+const maxFlakyJobDuration = 5 * time.Minute
 
 func (p jobProcessorFunc) Process(ctx context.Context, job model.Job) error {
 	return p(ctx, job)
@@ -65,6 +72,10 @@ func runWorker() error {
 	if err != nil {
 		return err
 	}
+	registry, err := newHandlerRegistry()
+	if err != nil {
+		return err
+	}
 	q, err := queue.NewRedisQueue("jobs")
 	if err != nil {
 		return fmt.Errorf("initialize job queue: %w", err)
@@ -75,7 +86,7 @@ func runWorker() error {
 	defer stop()
 	done := make(chan struct{})
 	go func() {
-		run(ctx, q, newHandlerRegistry(), config)
+		run(ctx, q, registry, config)
 		close(done)
 	}()
 
@@ -99,7 +110,11 @@ func (h handlerRegistry) Process(ctx context.Context, job model.Job) error {
 	return handler(ctx, job)
 }
 
-func newHandlerRegistry() handlerRegistry {
+func newHandlerRegistry() (handlerRegistry, error) {
+	allowedHosts, err := httpAllowedHostsFromEnv()
+	if err != nil {
+		return nil, err
+	}
 	return handlerRegistry{
 		"log": func(ctx context.Context, job model.Job) error {
 			if err := ctx.Err(); err != nil {
@@ -108,7 +123,121 @@ func newHandlerRegistry() handlerRegistry {
 			log.Printf("job %s: %q", job.ID, job.Payload)
 			return nil
 		},
+		"http":  newHTTPJobHandler(allowedHosts, newHTTPJobClient(defaultHTTPHandlerTimeout)),
+		"flaky": handleFlakyJob,
+	}, nil
+}
+
+type httpJobPayload struct {
+	URL  string `json:"url"`
+	Body string `json:"body"`
+}
+
+type flakyJobPayload struct {
+	Duration           string  `json:"duration"`
+	FailureProbability float64 `json:"failure_probability"`
+}
+
+func newHTTPJobClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
+}
+
+func httpAllowedHostsFromEnv() (map[string]struct{}, error) {
+	hosts := make(map[string]struct{})
+	for _, host := range strings.Split(os.Getenv("HTTP_ALLOWED_HOSTS"), ",") {
+		host = strings.ToLower(strings.TrimSpace(host))
+		if host == "" {
+			continue
+		}
+		parsed, err := url.Parse("https://" + host)
+		if err != nil || parsed.Host != host || parsed.Hostname() == "" || parsed.Port() != "" || parsed.User != nil {
+			return nil, fmt.Errorf("HTTP_ALLOWED_HOSTS must contain hostnames without schemes or ports")
+		}
+		hosts[parsed.Hostname()] = struct{}{}
+	}
+	return hosts, nil
+}
+
+func newHTTPJobHandler(allowedHosts map[string]struct{}, client *http.Client) jobHandler {
+	return func(ctx context.Context, job model.Job) error {
+		var payload httpJobPayload
+		if err := decodeHandlerPayload(job.Payload, &payload); err != nil {
+			return permanentError(fmt.Errorf("invalid HTTP job payload: %w", err))
+		}
+		target, err := url.ParseRequestURI(payload.URL)
+		if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Hostname() == "" || target.User != nil || target.Fragment != "" {
+			return permanentError(errors.New("HTTP job URL must be an absolute HTTP or HTTPS URL without user info or a fragment"))
+		}
+		if _, ok := allowedHosts[strings.ToLower(target.Hostname())]; !ok {
+			return permanentError(fmt.Errorf("HTTP job destination %q is not allowed", target.Hostname()))
+		}
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), strings.NewReader(payload.Body))
+		if err != nil {
+			return permanentError(fmt.Errorf("create HTTP job request: %w", err))
+		}
+		request.Header.Set("Content-Type", "text/plain; charset=utf-8")
+		response, err := client.Do(request)
+		if err != nil {
+			return retryableError(fmt.Errorf("send HTTP job request: %w", err))
+		}
+		defer response.Body.Close()
+		if response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices {
+			return nil
+		}
+		err = fmt.Errorf("HTTP job endpoint returned status %d", response.StatusCode)
+		if response.StatusCode >= http.StatusInternalServerError {
+			return retryableError(err)
+		}
+		return permanentError(err)
+	}
+}
+
+func handleFlakyJob(ctx context.Context, job model.Job) error {
+	var payload flakyJobPayload
+	if err := decodeHandlerPayload(job.Payload, &payload); err != nil {
+		return permanentError(fmt.Errorf("invalid flaky job payload: %w", err))
+	}
+	duration, err := time.ParseDuration(payload.Duration)
+	if err != nil || duration < 0 || duration > maxFlakyJobDuration {
+		return permanentError(fmt.Errorf("flaky job duration must be between 0 and %s", maxFlakyJobDuration))
+	}
+	if payload.FailureProbability < 0 || payload.FailureProbability > 1 {
+		return permanentError(errors.New("flaky job failure_probability must be between 0 and 1"))
+	}
+	if err := ctx.Err(); err != nil {
+		return retryableError(err)
+	}
+
+	if duration > 0 {
+		timer := time.NewTimer(duration)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return retryableError(ctx.Err())
+		case <-timer.C:
+		}
+	}
+	if rand.Float64() < payload.FailureProbability {
+		return retryableError(errors.New("simulated transient failure"))
+	}
+	return nil
+}
+
+func decodeHandlerPayload(payload string, target any) error {
+	decoder := json.NewDecoder(strings.NewReader(payload))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.New("payload must contain one JSON object")
+	}
+	return nil
 }
 
 func run(ctx context.Context, q jobQueue, processor jobProcessor, config retryConfig) {

@@ -22,6 +22,7 @@ import (
 )
 
 const maxJobRequestBytes = 1 << 20
+const maxIdempotencyKeyBytes = 255
 const apiShutdownTimeout = 10 * time.Second
 
 type JobRequest struct {
@@ -31,6 +32,7 @@ type JobRequest struct {
 
 type jobStore interface {
 	Push(ctx context.Context, job model.Job) error
+	PushWithIdempotencyKey(ctx context.Context, job model.Job, key string) (string, error)
 	GetJob(ctx context.Context, id string) (*model.Job, error)
 }
 
@@ -167,10 +169,34 @@ func submitJob(w http.ResponseWriter, r *http.Request, store jobStore) {
 		Payload:   req.Payload,
 		CreatedAt: time.Now().UTC(),
 	}
-	if err := store.Push(r.Context(), job); err != nil {
-		log.Printf("failed to enqueue job %s: %v", job.ID, err)
-		http.Error(w, "failed to enqueue job", http.StatusInternalServerError)
-		return
+	idempotencyKey := r.Header.Get("Idempotency-Key")
+	if strings.TrimSpace(idempotencyKey) == "" {
+		if idempotencyKey != "" {
+			http.Error(w, "Idempotency-Key must not be blank", http.StatusBadRequest)
+			return
+		}
+		if err := store.Push(r.Context(), job); err != nil {
+			log.Printf("failed to enqueue job %s: %v", job.ID, err)
+			http.Error(w, "failed to enqueue job", http.StatusInternalServerError)
+			return
+		}
+	} else {
+		idempotencyKey = strings.TrimSpace(idempotencyKey)
+		if len(idempotencyKey) > maxIdempotencyKeyBytes {
+			http.Error(w, "Idempotency-Key is too long", http.StatusBadRequest)
+			return
+		}
+		jobID, err := store.PushWithIdempotencyKey(r.Context(), job, idempotencyKey)
+		if errors.Is(err, queue.ErrIdempotencyConflict) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		if err != nil {
+			log.Printf("failed to enqueue job %s: %v", job.ID, err)
+			http.Error(w, "failed to enqueue job", http.StatusInternalServerError)
+			return
+		}
+		job.ID = jobID
 	}
 
 	writeJSON(w, http.StatusAccepted, map[string]string{

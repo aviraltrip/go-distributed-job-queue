@@ -2,7 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
@@ -127,6 +132,27 @@ func TestRunFailsAfterRetryLimit(t *testing.T) {
 	}
 }
 
+func TestRunRetriesFlakyJobBeforePermanentFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	q := &testJobQueue{
+		jobs:   []queue.Delivery{{Job: model.Job{ID: "job-1", Type: "flaky", Payload: `{"duration":"0s","failure_probability":1}`}, MessageID: "message-1"}},
+		cancel: cancel,
+	}
+	run(ctx, q, handlerRegistry{"flaky": handleFlakyJob}, retryConfig{
+		MaxRetries: 2,
+		BaseDelay:  time.Millisecond,
+		MaxDelay:   time.Millisecond,
+	})
+
+	if len(q.scheduled) != 2 {
+		t.Fatalf("scheduled retries = %d, want 2", len(q.scheduled))
+	}
+	if len(q.failed) != 1 || q.failed[0].Retries != 3 {
+		t.Fatalf("failed jobs = %#v, want one failed job after 3 attempts", q.failed)
+	}
+}
+
 func TestRunFinishesActiveJobAfterCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -205,6 +231,188 @@ func TestHandlerRegistry(t *testing.T) {
 	if err == nil || isRetryable(err) {
 		t.Fatalf("unknown job error = %v, want permanent failure", err)
 	}
+}
+
+func TestHTTPJobHandlerClassifiesResponses(t *testing.T) {
+	tests := []struct {
+		name        string
+		status      int
+		wantRetry   bool
+		wantSuccess bool
+	}{
+		{name: "success", status: http.StatusCreated, wantSuccess: true},
+		{name: "client error is permanent", status: http.StatusBadRequest},
+		{name: "server error is retryable", status: http.StatusServiceUnavailable, wantRetry: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost {
+					t.Errorf("method = %q, want POST", r.Method)
+				}
+				if r.Header.Get("Content-Type") != "text/plain; charset=utf-8" {
+					t.Errorf("content type = %q", r.Header.Get("Content-Type"))
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read request body: %v", err)
+				}
+				if string(body) != "hello" {
+					t.Errorf("request body = %q, want hello", body)
+				}
+				w.WriteHeader(tt.status)
+			}))
+			defer server.Close()
+
+			parsed, err := url.Parse(server.URL)
+			if err != nil {
+				t.Fatalf("parse server URL: %v", err)
+			}
+			handler := newHTTPJobHandler(
+				map[string]struct{}{parsed.Hostname(): {}},
+				newHTTPJobClient(time.Second),
+			)
+			err = handler(context.Background(), model.Job{Payload: marshalHTTPPayload(t, server.URL, "hello")})
+			if tt.wantSuccess && err != nil {
+				t.Fatalf("handler error = %v, want success", err)
+			}
+			if !tt.wantSuccess && err == nil {
+				t.Fatal("handler succeeded, want an error")
+			}
+			if got := isRetryable(err); got != tt.wantRetry {
+				t.Fatalf("retryable = %t, want %t; error: %v", got, tt.wantRetry, err)
+			}
+		})
+	}
+}
+
+func TestHTTPJobHandlerRejectsDisallowedHostsAndRedirects(t *testing.T) {
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("HTTP handler followed a redirect")
+	}))
+	defer redirectTarget.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, redirectTarget.URL, http.StatusFound)
+	}))
+	defer redirect.Close()
+
+	parsed, err := url.Parse(redirect.URL)
+	if err != nil {
+		t.Fatalf("parse redirect URL: %v", err)
+	}
+	handler := newHTTPJobHandler(map[string]struct{}{parsed.Hostname(): {}}, newHTTPJobClient(time.Second))
+	err = handler(context.Background(), model.Job{Payload: marshalHTTPPayload(t, redirect.URL, "hello")})
+	if err == nil || isRetryable(err) {
+		t.Fatalf("redirect response error = %v, want permanent failure", err)
+	}
+	disallowed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Fatal("HTTP handler contacted a disallowed host")
+	}))
+	defer disallowed.Close()
+	err = newHTTPJobHandler(nil, newHTTPJobClient(time.Second))(
+		context.Background(),
+		model.Job{Payload: marshalHTTPPayload(t, disallowed.URL, "hello")},
+	)
+	if err == nil || isRetryable(err) {
+		t.Fatalf("disallowed host error = %v, want permanent failure", err)
+	}
+}
+
+func TestHTTPJobHandlerRetriesNetworkAndTimeoutErrors(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+	}))
+	parsed, err := url.Parse(server.URL)
+	if err != nil {
+		server.Close()
+		t.Fatalf("parse server URL: %v", err)
+	}
+	timeoutHandler := newHTTPJobHandler(
+		map[string]struct{}{parsed.Hostname(): {}},
+		newHTTPJobClient(10*time.Millisecond),
+	)
+	err = timeoutHandler(context.Background(), model.Job{Payload: marshalHTTPPayload(t, server.URL, "hello")})
+	server.Close()
+	if err == nil || !isRetryable(err) {
+		t.Fatalf("timeout error = %v, want retryable failure", err)
+	}
+
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closed.URL
+	closed.Close()
+	parsed, err = url.Parse(closedURL)
+	if err != nil {
+		t.Fatalf("parse closed server URL: %v", err)
+	}
+	err = newHTTPJobHandler(
+		map[string]struct{}{parsed.Hostname(): {}},
+		newHTTPJobClient(time.Second),
+	)(context.Background(), model.Job{Payload: marshalHTTPPayload(t, closedURL, "hello")})
+	if err == nil || !isRetryable(err) {
+		t.Fatalf("network error = %v, want retryable failure", err)
+	}
+}
+
+func TestHTTPJobHandlerRejectsInvalidPayloads(t *testing.T) {
+	handler := newHTTPJobHandler(nil, newHTTPJobClient(time.Second))
+	for _, payload := range []string{
+		`not-json`,
+		`{"url":"file:///etc/passwd","body":"hello"}`,
+		`{"url":"https://example.test","body":"hello","other":true}`,
+		`{"url":"https://example.test","body":"hello"} {}`,
+	} {
+		err := handler(context.Background(), model.Job{Payload: payload})
+		if err == nil || isRetryable(err) {
+			t.Errorf("payload %q error = %v, want permanent failure", payload, err)
+		}
+	}
+}
+
+func TestFlakyHandler(t *testing.T) {
+	tests := []struct {
+		name      string
+		payload   string
+		wantError bool
+		retryable bool
+	}{
+		{name: "does not fail at zero probability", payload: `{"duration":"0s","failure_probability":0}`},
+		{name: "fails at full probability", payload: `{"duration":"0s","failure_probability":1}`, wantError: true, retryable: true},
+		{name: "rejects probability outside range", payload: `{"duration":"0s","failure_probability":1.1}`, wantError: true},
+		{name: "rejects excessive duration", payload: `{"duration":"6m","failure_probability":0}`, wantError: true},
+		{name: "rejects unknown fields", payload: `{"duration":"0s","failure_probability":0,"other":true}`, wantError: true},
+		{name: "rejects multiple JSON values", payload: `{"duration":"0s","failure_probability":0} {}`, wantError: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := handleFlakyJob(context.Background(), model.Job{Payload: tt.payload})
+			if (err != nil) != tt.wantError {
+				t.Fatalf("error = %v, want error %t", err, tt.wantError)
+			}
+			if err != nil && isRetryable(err) != tt.retryable {
+				t.Fatalf("retryable = %t, want %t", isRetryable(err), tt.retryable)
+			}
+		})
+	}
+}
+
+func TestFlakyHandlerHonorsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := handleFlakyJob(ctx, model.Job{Payload: `{"duration":"1s","failure_probability":0}`})
+	if err == nil || !isRetryable(err) {
+		t.Fatalf("canceled job error = %v, want retryable failure", err)
+	}
+}
+
+func marshalHTTPPayload(t *testing.T, target, body string) string {
+	t.Helper()
+	payload, err := json.Marshal(httpJobPayload{URL: target, Body: body})
+	if err != nil {
+		t.Fatalf("marshal HTTP payload: %v", err)
+	}
+	return string(payload)
 }
 
 func TestRetryDelay(t *testing.T) {

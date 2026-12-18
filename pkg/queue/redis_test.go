@@ -2,7 +2,9 @@ package queue
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -139,6 +141,59 @@ func TestPushIsIdempotentForSameJob(t *testing.T) {
 		t.Fatalf("read stream length: %v", err)
 	} else if got != 1 {
 		t.Fatalf("stream length = %d, want 1", got)
+	}
+}
+
+func TestPushWithIdempotencyKey(t *testing.T) {
+	server := miniredis.RunT(t)
+	q := newTestQueue(t, server, "jobs", "worker-1", time.Second)
+	ctx := context.Background()
+
+	first := model.Job{ID: "job-1", Type: "http", Payload: `{"url":"https://example.test","body":"hello"}`}
+	jobID, err := q.PushWithIdempotencyKey(ctx, first, "request-1")
+	if err != nil {
+		t.Fatalf("push first job: %v", err)
+	}
+	if jobID != first.ID {
+		t.Fatalf("first job ID = %q, want %q", jobID, first.ID)
+	}
+	if ttl := server.TTL(q.name + ":idem:" + idempotencyKeyHash("request-1")); ttl != idempotencyTTL {
+		t.Fatalf("idempotency TTL = %s, want %s", ttl, idempotencyTTL)
+	}
+
+	retry := first
+	retry.ID = "job-2"
+	jobID, err = q.PushWithIdempotencyKey(ctx, retry, "request-1")
+	if err != nil {
+		t.Fatalf("push duplicate request: %v", err)
+	}
+	if jobID != first.ID {
+		t.Fatalf("duplicate job ID = %q, want original ID %q", jobID, first.ID)
+	}
+
+	different := retry
+	different.Payload = "different"
+	if _, err := q.PushWithIdempotencyKey(ctx, different, "request-1"); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("different request error = %v, want idempotency conflict", err)
+	}
+	if got, err := q.client.XLen(ctx, q.stream).Result(); err != nil {
+		t.Fatalf("read stream length: %v", err)
+	} else if got != 1 {
+		t.Fatalf("stream length = %d, want 1", got)
+	}
+
+	server.FastForward(idempotencyTTL)
+	jobID, err = q.PushWithIdempotencyKey(ctx, retry, "request-1")
+	if err != nil {
+		t.Fatalf("push after idempotency expiry: %v", err)
+	}
+	if jobID != retry.ID {
+		t.Fatalf("job ID after expiry = %q, want %q", jobID, retry.ID)
+	}
+	if got, err := q.client.XLen(ctx, q.stream).Result(); err != nil {
+		t.Fatalf("read stream length after expiry: %v", err)
+	} else if got != 2 {
+		t.Fatalf("stream length after expiry = %d, want 2", got)
 	}
 }
 
@@ -316,4 +371,9 @@ func newTestQueue(t *testing.T, server *miniredis.Miniredis, name, consumer stri
 		}
 	})
 	return q
+}
+
+func idempotencyKeyHash(key string) string {
+	hash := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(hash[:])
 }

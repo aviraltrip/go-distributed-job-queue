@@ -51,6 +51,7 @@ services:
       REDIS_ADDR: redis:6379
       REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
       REDIS_TLS: "false"
+      HTTP_ALLOWED_HOSTS: ${HTTP_ALLOWED_HOSTS:-}
     depends_on:
       redis:
         condition: service_healthy

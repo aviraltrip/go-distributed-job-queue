@@ -2,7 +2,9 @@ package queue
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,9 +21,11 @@ import (
 const (
 	defaultClaimIdle = time.Minute
 	statusRetention  = 7 * 24 * time.Hour
+	idempotencyTTL   = 24 * time.Hour
 )
 
 var ErrJobNotFound = errors.New("job not found")
+var ErrIdempotencyConflict = errors.New("idempotency key was already used with a different job")
 
 type Delivery struct {
 	Job       model.Job
@@ -149,6 +153,59 @@ func (q *RedisQueue) Push(ctx context.Context, job model.Job) error {
 
 	_, err = pushJobScript.Run(ctx, q.client, []string{q.stream, q.statusKey(job.ID)}, string(data), string(job.Status)).Result()
 	return err
+}
+
+func (q *RedisQueue) PushWithIdempotencyKey(ctx context.Context, job model.Job, key string) (string, error) {
+	if job.ID == "" {
+		return "", errors.New("job ID is required")
+	}
+	if key == "" {
+		return "", errors.New("idempotency key is required")
+	}
+	if err := q.ensureReady(ctx); err != nil {
+		return "", err
+	}
+
+	job.Status = model.JobStatusQueued
+	job.UpdatedAt = time.Now().UTC()
+	data, err := json.Marshal(job)
+	if err != nil {
+		return "", err
+	}
+
+	keyHash := sha256.Sum256([]byte(key))
+	fingerprintHash := sha256.Sum256([]byte(job.Type + "\x00" + job.Payload))
+	result, err := pushIdempotentJobScript.Run(
+		ctx,
+		q.client,
+		[]string{q.stream, q.statusKey(job.ID), q.name + ":idem:" + hex.EncodeToString(keyHash[:])},
+		string(data),
+		string(job.Status),
+		hex.EncodeToString(fingerprintHash[:]),
+		job.ID+"|"+hex.EncodeToString(fingerprintHash[:]),
+		int(idempotencyTTL.Seconds()),
+		job.ID,
+	).Result()
+	if err != nil {
+		return "", err
+	}
+
+	values, ok := result.([]interface{})
+	if !ok || len(values) != 2 {
+		return "", fmt.Errorf("unexpected idempotent enqueue result %T", result)
+	}
+	code, ok := values[0].(int64)
+	if !ok {
+		return "", fmt.Errorf("unexpected idempotent enqueue status %T", values[0])
+	}
+	jobID, ok := values[1].(string)
+	if !ok {
+		return "", fmt.Errorf("unexpected idempotent enqueue job ID %T", values[1])
+	}
+	if code == -1 {
+		return "", ErrIdempotencyConflict
+	}
+	return jobID, nil
 }
 
 func (q *RedisQueue) Pop(ctx context.Context) (*Delivery, error) {
@@ -402,6 +459,41 @@ end
 redis.call("HSET", KEYS[2], "job", ARGV[1], "status", ARGV[2])
 redis.call("XADD", KEYS[1], "*", "job", ARGV[1])
 return 1
+`)
+
+var pushIdempotentJobScript = redis.NewScript(`
+local streamType = redis.call("TYPE", KEYS[1]).ok
+local statusType = redis.call("TYPE", KEYS[2]).ok
+local idempotencyType = redis.call("TYPE", KEYS[3]).ok
+if streamType ~= "none" and streamType ~= "stream" then
+  return redis.error_reply("job stream key has the wrong type")
+end
+if statusType ~= "none" and statusType ~= "hash" then
+  return redis.error_reply("job status key has the wrong type")
+end
+if idempotencyType ~= "none" and idempotencyType ~= "string" then
+  return redis.error_reply("idempotency key has the wrong type")
+end
+local existing = redis.call("GET", KEYS[3])
+if existing then
+  local separator = string.find(existing, "|", 1, true)
+  if not separator then
+    return redis.error_reply("idempotency record is invalid")
+  end
+  local existingID = string.sub(existing, 1, separator - 1)
+  local existingFingerprint = string.sub(existing, separator + 1)
+  if existingFingerprint ~= ARGV[3] then
+    return {-1, existingID}
+  end
+  return {0, existingID}
+end
+if redis.call("HGET", KEYS[2], "job") then
+  return redis.error_reply("job ID already exists")
+end
+redis.call("HSET", KEYS[2], "job", ARGV[1], "status", ARGV[2])
+redis.call("XADD", KEYS[1], "*", "job", ARGV[1])
+redis.call("SET", KEYS[3], ARGV[4], "EX", ARGV[5])
+return {1, ARGV[6]}
 `)
 
 var scheduleRetryScript = redis.NewScript(`

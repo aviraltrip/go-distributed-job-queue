@@ -17,15 +17,18 @@ import (
 )
 
 type testJobStore struct {
-	job     model.Job
-	jobs    map[string]model.Job
-	pushErr error
-	getErr  error
-	pushed  bool
+	job             model.Job
+	jobs            map[string]model.Job
+	idempotencyJobs map[string]model.Job
+	pushErr         error
+	getErr          error
+	pushed          bool
+	pushCount       int
 }
 
 func (s *testJobStore) Push(_ context.Context, job model.Job) error {
 	s.pushed = true
+	s.pushCount++
 	s.job = job
 	if s.pushErr != nil {
 		return s.pushErr
@@ -35,6 +38,30 @@ func (s *testJobStore) Push(_ context.Context, job model.Job) error {
 	}
 	s.jobs[job.ID] = job
 	return nil
+}
+
+func (s *testJobStore) PushWithIdempotencyKey(_ context.Context, job model.Job, key string) (string, error) {
+	s.pushed = true
+	if s.pushErr != nil {
+		return "", s.pushErr
+	}
+	if s.idempotencyJobs == nil {
+		s.idempotencyJobs = make(map[string]model.Job)
+	}
+	if existing, ok := s.idempotencyJobs[key]; ok {
+		if existing.Type != job.Type || existing.Payload != job.Payload {
+			return "", queue.ErrIdempotencyConflict
+		}
+		return existing.ID, nil
+	}
+	s.pushCount++
+	s.job = job
+	s.idempotencyJobs[key] = job
+	if s.jobs == nil {
+		s.jobs = make(map[string]model.Job)
+	}
+	s.jobs[job.ID] = job
+	return job.ID, nil
 }
 
 func (s *testJobStore) GetJob(_ context.Context, id string) (*model.Job, error) {
@@ -170,6 +197,74 @@ func TestSubmitJob(t *testing.T) {
 			}
 			if response.ID != store.job.ID || response.Status != "queued" {
 				t.Fatalf("response = %#v", response)
+			}
+		})
+	}
+}
+
+func TestSubmitJobWithIdempotencyKey(t *testing.T) {
+	store := &testJobStore{}
+	handler := newJobHandler(store)
+	submit := func(payload string) (int, string) {
+		req := httptest.NewRequest(http.MethodPost, "/jobs", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", "request-1")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		var response struct {
+			ID string `json:"id"`
+		}
+		if rec.Code == http.StatusAccepted {
+			if err := json.NewDecoder(rec.Body).Decode(&response); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+		}
+		return rec.Code, response.ID
+	}
+
+	firstStatus, firstID := submit(`{"type":"http","payload":"request"}`)
+	secondStatus, secondID := submit(`{"type":"http","payload":"request"}`)
+	if firstStatus != http.StatusAccepted || secondStatus != http.StatusAccepted {
+		t.Fatalf("statuses = %d, %d; want %d, %d", firstStatus, secondStatus, http.StatusAccepted, http.StatusAccepted)
+	}
+	if firstID == "" || secondID != firstID {
+		t.Fatalf("job IDs = %q, %q; want the same non-empty ID", firstID, secondID)
+	}
+	if store.pushCount != 1 {
+		t.Fatalf("enqueue count = %d, want 1", store.pushCount)
+	}
+
+	conflictStatus, _ := submit(`{"type":"http","payload":"different"}`)
+	if conflictStatus != http.StatusConflict {
+		t.Fatalf("conflicting request status = %d, want %d", conflictStatus, http.StatusConflict)
+	}
+	if store.pushCount != 1 {
+		t.Fatalf("enqueue count after conflict = %d, want 1", store.pushCount)
+	}
+}
+
+func TestSubmitJobRejectsInvalidIdempotencyKey(t *testing.T) {
+	tests := []struct {
+		name string
+		key  string
+	}{
+		{name: "blank", key: "  "},
+		{name: "too long", key: strings.Repeat("x", maxIdempotencyKeyBytes+1)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &testJobStore{}
+			req := httptest.NewRequest(http.MethodPost, "/jobs", strings.NewReader(`{"type":"http","payload":"request"}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Idempotency-Key", tt.key)
+			rec := httptest.NewRecorder()
+			newJobHandler(store).ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+			}
+			if store.pushed {
+				t.Fatal("job was enqueued with an invalid idempotency key")
 			}
 		})
 	}

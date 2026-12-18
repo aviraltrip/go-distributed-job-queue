@@ -10,7 +10,29 @@ A Go job queue backed by Redis Streams. The API accepts jobs; workers process th
 - Graceful API and worker shutdown.
 - Docker Compose with Redis password auth, AOF persistence, and health checks.
 
-Delivery is **at least once**. Handlers must be safe to run more than once. The only built-in handler is `log`; add handlers for your own job types. Handler errors are permanent unless marked retryable.
+Delivery is **at least once**. Handlers must be safe to run more than once. Handler errors are permanent unless marked retryable.
+
+Built-in handlers are `log`, `http`, and `flaky`. For `http` and `flaky`, the job's `payload` string contains handler-specific JSON. The `http` handler sends a POST with a 10-second timeout. Set `HTTP_ALLOWED_HOSTS` to a comma-separated list of exact hostnames before using it; destinations not on that list are rejected and redirects are not followed. Network errors and 5xx responses are retryable, while 4xx responses are permanent. Its payload is JSON with `url` and `body` fields:
+
+```json
+{"url":"https://hooks.example.com/jobs","body":"hello"}
+```
+
+The `flaky` handler accepts a duration and a failure probability from 0 to 1:
+
+```json
+{"duration":"250ms","failure_probability":0.5}
+```
+
+Submit it with the payload encoded as a JSON string:
+
+```powershell
+curl.exe -X POST -H "Content-Type: application/json" `
+  -d '{"type":"flaky","payload":"{\"duration\":\"250ms\",\"failure_probability\":0.5}"}' `
+  http://localhost:8080/jobs
+```
+
+`POST /jobs` also accepts an optional `Idempotency-Key` header. The key-to-job mapping and stream enqueue are written by one Redis script and expire after 24 hours. Reusing a key with a different type or payload returns `409 Conflict`. This prevents duplicate enqueueing for that key; it does not change at-least-once delivery or make a handler idempotent.
 
 ## Run with Docker Compose
 
@@ -51,6 +73,7 @@ docker compose down
 | `REDIS_ADDR` | `localhost:6379` | Redis address |
 | `REDIS_USERNAME`, `REDIS_PASSWORD` | empty | Redis ACL credentials |
 | `REDIS_TLS` | `false` | Enable TLS for Redis connections |
+| `HTTP_ALLOWED_HOSTS` | empty | Exact hostnames the `http` handler may POST to |
 | `JOB_MAX_RETRIES` | `3` | Retries after the initial attempt |
 | `JOB_RETRY_BASE_DELAY` | `1s` | Initial retry delay |
 | `JOB_RETRY_MAX_DELAY` | `1m` | Maximum retry delay |
